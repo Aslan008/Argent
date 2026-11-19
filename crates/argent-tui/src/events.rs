@@ -180,6 +180,10 @@ pub enum ArgentEvent {
         initial_checked: Option<Vec<bool>>,
     },
     Done,
+    /// A turn began in the bridge. Also sent for turns the TUI did not start —
+    /// vibe's auto-turn and a fired watch — so the interface knows the model is
+    /// busy and Ctrl+C stops it instead of arming the exit.
+    TurnStart,
     /// The bridge acknowledged a stop request but the turn is still unwinding.
     /// Distinct from `Done` so the frontend does not treat the turn as finished
     /// (which would let a queued message start a concurrent second turn).
@@ -459,6 +463,7 @@ pub fn parse_py_event(dict: &Bound<'_, PyDict>) -> PyResult<Option<ArgentEvent>>
             Ok(Some(ArgentEvent::ToolGenerating { name, bytes, delta }))
         }
         "done" => Ok(Some(ArgentEvent::Done)),
+        "turn_start" => Ok(Some(ArgentEvent::TurnStart)),
         "cancelling" => Ok(Some(ArgentEvent::Cancelling)),
         "exit" => Ok(Some(ArgentEvent::Exit)),
         "ui_style" => {

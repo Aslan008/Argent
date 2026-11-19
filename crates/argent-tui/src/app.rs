@@ -3020,6 +3020,17 @@ impl App {
                     self.dirty.set(true);
                 }
             }
+            ArgentEvent::TurnStart => {
+                // The bridge started a turn. A user prompt already set this, but
+                // vibe's auto-turn and a fired watch start outside the TUI: without
+                // this arm `is_busy` stayed false, so Ctrl+C armed the exit instead
+                // of stopping the model, and the queue could start on top of it.
+                self.begin_turn_if_idle();
+                self.is_busy = true;
+                self.is_cancelling = false;
+                self.is_command_in_flight = false;
+                self.reject_streak = 0;
+            }
             ArgentEvent::Done => {
                 self.is_busy = false;
                 self.is_command_in_flight = false;
@@ -5574,5 +5585,28 @@ mod output_tests {
         assert!(matches!(app.messages[1], MessageItem::Output(_)));
         // The placeholder stays last, so the result still lands under its output.
         assert!(matches!(app.messages[2], MessageItem::Tool { is_running: true, .. }));
+    }
+
+    #[test]
+    fn a_turn_started_by_the_bridge_makes_the_ui_busy() {
+        // Vibe's auto-turn and a fired watch start in the bridge, not in the TUI.
+        // Without the event the interface stayed idle, so Ctrl+C armed the exit
+        // instead of stopping the model the person was trying to stop.
+        let mut app = App::new();
+        assert!(!app.is_busy);
+
+        app.handle_event(ArgentEvent::TurnStart);
+
+        assert!(app.is_busy);
+        assert!(app.turn_started.is_some());
+        assert!(!app.is_cancelling);
+
+        app.handle_event(ArgentEvent::Cancelling);
+        assert!(app.is_cancelling);
+
+        app.handle_event(ArgentEvent::Done);
+        assert!(!app.is_busy);
+        assert!(!app.is_cancelling);
+        assert!(app.turn_started.is_none());
     }
 }

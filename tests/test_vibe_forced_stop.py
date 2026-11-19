@@ -126,8 +126,9 @@ def test_the_run_ending_never_flips_the_switch(timers, monkeypatch):
 
 
 def test_an_unfinished_turn_continues(timers):
-    # A tool-call limit, a provider error, a lost network: the work is not done and the
-    # run is allowed to pick itself up.
+    # A tool-call limit is work left to do: the run is allowed to pick itself up.
+    # Provider and network failures are the opposite (see the halting tests below):
+    # retrying them a second later is the heartbeat loop, not progress.
     session = _Session(tools=9, end="tool call limit")
     bridge = _Bridge(session)
 
@@ -188,3 +189,64 @@ def test_a_turn_with_tools_resets_idle_counter(timers):
     bridge._maybe_auto_continue()
     assert bridge._idle_turns == 0
     assert len(timers) == 3
+
+
+@pytest.mark.parametrize("reason", [
+    "provider error",
+    "provider could not be created",
+    "provider config invalid",
+    "fallback stream failed",
+    "network lost",
+    "context overflow after 3 shrinks",
+    "turn raised",
+    "unhandled error",
+])
+def test_a_failed_turn_halts_the_run_instead_of_heartbeating(timers, reason):
+    """Регрессия DeepSeek 402: ошибка провайдера завершала ход, а автоход через
+    секунду отправлял тот же запрос снова — ошибка, «[Heartbeat завершен]
+    Продолжай.», ошибка. Инструменты в этом ходу ничего не меняют: работа не
+    продвинулась, провайдер сломан, повторять нечего."""
+    bridge = _Bridge(_Session(tools=7, end=reason))
+
+    bridge._maybe_auto_continue()
+
+    assert timers == [], f"после «{reason}» автоход всё равно запланирован"
+    assert bridge._idle_turns == 0
+    assert bridge.vibe_mode is True, "vibe — переключатель одобрений, а не одна задача"
+    assert any("автоход остановлен" in e.get("text", "") for e in bridge.events)
+
+
+def test_a_user_cancel_halts_the_run_without_a_heartbeat(timers):
+    """Ctrl+C закрывает генератор, и ход помечается «interrupted — the caller
+    stopped reading». Раньше это считалось незавершённой работой, и vibe через
+    секунду запускал новый ход за спиной у человека."""
+    bridge = _Bridge(_Session(tools=5, end="interrupted — the caller stopped reading"))
+
+    bridge._maybe_auto_continue()
+
+    assert timers == [], "отменённый ход не должен продолжаться сам"
+    assert bridge._idle_turns == 0
+    assert not any("автоход" in e.get("text", "") for e in bridge.events)
+
+
+def test_cancel_turn_disarms_the_timer_and_pending_wakes(monkeypatch):
+    """Нажатие Ctrl+C отменяет и уже взведённый автоход, и пробуждения, которые
+    пришли, пока ход ещё выполнялся: иначе `_drain_wakes` запустил бы новый ход
+    сразу после отменённого."""
+    bridge = rb.ReplBridge()
+    bridge._pending_wakes.append("[Heartbeat завершен] Продолжай.")
+    cancelled = []
+
+    class _Timer:
+        def cancel(self):
+            cancelled.append(True)
+
+    bridge._auto_timer = _Timer()
+    monkeypatch.setattr(bridge.session, "cancel", lambda: None)
+    monkeypatch.setattr(bridge.agent, "repair_history", lambda: None)
+
+    bridge.cancel_turn()
+
+    assert cancelled == [True]
+    assert bridge._auto_timer is None
+    assert bridge._pending_wakes == []

@@ -315,6 +315,27 @@ AUTO_MAX_WAKES = 40
 #: unattended run must not treat any of them as progress and wake again.
 _FORCED_STOP_REASONS = {"loop guard", "tool call written as text"}
 
+#: Turn endings that are failures of the provider, the network or the turn itself.
+#: They are not "work left to do": a new turn one second later sends the same request
+#: to the same broken provider, fails the same way and pokes itself again. That is
+#: exactly the heartbeat loop that followed every DeepSeek 402: an error, then
+#: "[Heartbeat завершен] Продолжай.", then the same error, forever.
+#:
+#: A cancellation lands here too: the worker closes the generator, which records
+#: "interrupted — the caller stopped reading". The person took control, so the
+#: unattended run must stop instead of starting the next turn behind their back.
+_HALTING_ENDINGS = (
+    "provider error",
+    "provider could not be created",
+    "provider config invalid",
+    "fallback stream failed",
+    "network lost",
+    "context overflow",
+    "turn raised",
+    "unhandled error",
+    "interrupted — the caller stopped reading",
+)
+
 #: Turn endings that mean "the work is not done — pick it up again". Everything else
 #: ends the run: a final answer, a stop by the person, or a reason nobody anticipated.
 #: The list is explicit rather than a blacklist on purpose — a mode that keeps poking
@@ -323,16 +344,7 @@ _UNFINISHED_ENDINGS = (
     "heartbeat_signal",
     "tool call limit",
     "length limit hit repeatedly",
-    "context overflow",
-    "provider error",
-    "provider could not be created",
-    "provider config invalid",
-    "network lost",
-    "fallback stream failed",
     "salvage continuations exhausted",
-    "turn raised",
-    "unhandled error",
-    "interrupted — the caller stopped reading",
 )
 
 _HEARTBEAT_FULL = re.compile(
@@ -1041,6 +1053,22 @@ class ReplBridge:
                 f"Vibe остаётся включён; напишите что-нибудь, чтобы продолжить.]")})
             return
 
+        # A failed turn is not progress, and trying again one second later sends
+        # the same request to the same broken provider: the 402 comes back, the
+        # heartbeat queues another turn, and the loop never ends. A cancellation
+        # lands here too (the worker closes the generator, recording
+        # "interrupted — the caller stopped reading"), and the person's Ctrl+C
+        # must not be undone by a timer they cannot see.
+        if any(ended == r or ended.startswith(r) for r in _HALTING_ENDINGS):
+            self._idle_turns = 0
+            self._cancel_auto()
+            if ended != "interrupted — the caller stopped reading":
+                self._emit({"type": "notice", "text": (
+                    f"[System: ход завершён с ошибкой ({ended}) — автоход остановлен, "
+                    f"чтобы не повторять её. Vibe остаётся включён; устраните причину "
+                    f"и напишите «продолжай».]")})
+            return
+
         # The agent's own final answer means the work is finished. Poking it afterwards
         # is what made vibe feel broken: a heartbeat arrived after every completed turn,
         # while nothing was running. The same goes for a turn the person stopped — they
@@ -1182,6 +1210,13 @@ class ReplBridge:
             # The agent and its tools may print from arbitrary threads. Without
             # the trap those writes land on the alternate screen and can shift
             # the toolbar/cards until a resize forces a full repaint.
+            #
+            # The frontend is told a turn has started even when it did not start
+            # it: vibe's auto-turn and a fired watch begin here, while the TUI
+            # only saw `done` for the previous one. Without this event the TUI
+            # believed it was idle during an unattended turn, so Ctrl+C took the
+            # "press again to exit" branch instead of stopping the model.
+            self._emit({"type": "turn_start"})
             with self._trap:
                 self.session._run_turn(user_input)
             try:
@@ -1214,6 +1249,15 @@ class ReplBridge:
 
     def cancel_turn(self) -> None:
         """Cancel current execution and repair conversation history."""
+        # A stop is the person taking control: a heartbeat timer armed before the
+        # press must not outlive it and start a turn they just cancelled. The same
+        # goes for wake-ups that arrived while the cancelled turn was running —
+        # `_drain_wakes` runs when it ends and would otherwise start a new turn.
+        self._cancel_auto()
+        self._idle_turns = 0
+        self._wakes_in_a_row = 0
+        with self.session._lock:
+            self._pending_wakes.clear()
         self.session.cancel()
         # The session flag is only read between tools, so a `run_command` already
         # in flight never saw it: Ctrl+C during a build waited for the build.

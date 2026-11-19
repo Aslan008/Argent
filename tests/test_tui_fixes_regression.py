@@ -147,9 +147,9 @@ def test_vibe_keeps_going_while_work_gets_done(monkeypatch):
 def test_a_run_of_turns_that_do_nothing_stops_the_run(monkeypatch):
     """The signal is the agent's own ending: a final answer, or a turn it cut short.
 
-    Anything the work did not conclude on (a limit, an error, a wake it asked for) is
-    the only case that continues by itself. The run stops either way — vibe itself does
-    not: it is an approval switch the person turns on and off, not a one-shot task.
+    Only a limit the work ran into (or a wake it asked for) continues by itself. A
+    provider error or a cancellation stops the run. Vibe itself does not: it is an
+    approval switch the person turns on and off, not a one-shot task.
     """
     bridge = ReplBridge()
     bridge.set_vibe(True)

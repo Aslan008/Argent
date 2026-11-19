@@ -81,6 +81,94 @@ RESUME_NOTE = ("[Argent: соединение оборвалось на этом
                "не повторяй написанное, не извиняйся и не пересказывай начало.]")
 
 
+def _provider_stream(open_stream, stopped):
+    """Yield a provider's chunks so a stop ends even a silent request at once.
+
+    Both halves of a provider call can block on the network: `open_stream()` —
+    the SDK's `stream_chat` — still waits for the response headers even with
+    `stream=True`, and the chunk iterator then blocks on the socket. The stop flag
+    used to be read only between chunks, so Ctrl+C during a silent provider (a
+    hung endpoint, a generation that had not produced its first token yet) waited
+    out the read timeout — five minutes by default — while the UI showed
+    "Останавливаю…".
+
+    Both happen on a daemon thread here, and this generator polls the queue. On a
+    stop it closes the response (releasing the socket), hands the turn one empty
+    chunk — the loop's first statement is the stop check — and returns. A read
+    that refuses to unblock cannot hold the turn any more: nothing waits for the
+    thread, and a stream that appears after the cancel is closed on arrival.
+    """
+    import contextvars
+    import queue
+    import threading
+
+    events: "queue.Queue" = queue.Queue()
+    cancel = threading.Event()
+    active = {"stream": None}
+
+    def close_stream(stream) -> None:
+        close = getattr(stream, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+
+    def pump():
+        try:
+            if cancel.is_set():        # stopped before the request went out
+                return
+            stream = open_stream()
+            active["stream"] = stream
+            if cancel.is_set():
+                close_stream(stream)
+                return
+            for item in stream:
+                events.put(("chunk", item))
+            events.put(("end", None))
+        except BaseException as exc:   # delivered to the turn, not swallowed
+            events.put(("error", exc))
+        finally:
+            active["stream"] = None
+
+    # The request keeps the caller's context (tracing, approval state), exactly as
+    # the rest of the agent's off-thread work does.
+    ctx = contextvars.copy_context()
+    threading.Thread(
+        target=lambda: ctx.run(pump),
+        daemon=True,
+        name="ArgentProviderStream",
+    ).start()
+    try:
+        while True:
+            try:
+                kind, item = events.get(timeout=0.1)
+            except queue.Empty:
+                if stopped():
+                    cancel.set()
+                    yield {}
+                    return
+                continue
+            if kind == "chunk":
+                yield item
+            elif kind == "end":
+                return
+            else:
+                raise item
+    finally:
+        cancel.set()
+        stream = active.get("stream")
+        if stream is not None:
+            # Closing a socket can block in a provider's SDK; the turn is already
+            # over, so it must not wait for that here.
+            threading.Thread(
+                target=close_stream,
+                args=(stream,),
+                daemon=True,
+                name="ArgentProviderClose",
+            ).start()
+
+
 # Markers that mean "the model started writing a tool call as raw text".
 _RAW_TOOL_MARKERS = ('```json', '{\n  "name":')
 # A marker can start in one chunk and finish in the next, so the scan has to
@@ -2067,16 +2155,17 @@ When solving non-trivial problems, formulating plans, or taking actions:
                         "compacting the history first...]")}
                     continue
 
-                response_stream = provider.stream_chat(
-                    model=self.model_name,
-                    messages=cleaned_messages,
-                    tools=active_tools,
-                    context_window=self.max_context_tokens if self.provider not in ("zai", "openrouter", "claude", "deepseek", "gemini", "xkiro", "wormsoft") else None,
-                    temperature=temp,
-                    format_schema=step_schema,
-                )
-
-                for chunk in response_stream:
+                for chunk in _provider_stream(
+                    lambda: provider.stream_chat(
+                        model=self.model_name,
+                        messages=cleaned_messages,
+                        tools=active_tools,
+                        context_window=self.max_context_tokens if self.provider not in ("zai", "openrouter", "claude", "deepseek", "gemini", "xkiro", "wormsoft") else None,
+                        temperature=temp,
+                        format_schema=step_schema,
+                    ),
+                    lambda: self._stop_requested,
+                ):
                     if self._stop_requested:
                         self._log_turn_end("turn stopped by user request during stream")
                         yield {"type": "error", "content": "\n[System: Выполнение прервано пользователем (Ctrl+C / Telegram)]"}
@@ -2257,19 +2346,17 @@ When solving non-trivial problems, formulating plans, or taking actions:
                     # Already prompted but tools still rejected — answer without
                     # tools so the turn doesn't crash.
                     try:
-                        fallback_stream = provider.stream_chat(
-                            model=self.model_name,
-                            messages=cleaned_messages,
-                            tools=None,
-                            context_window=self.max_context_tokens if self.provider not in ("zai", "openrouter", "claude", "deepseek", "gemini", "xkiro", "wormsoft") else None,
-                            temperature=temp,
-                        )
-                        for chunk in fallback_stream:
+                        for chunk in _provider_stream(
+                            lambda: provider.stream_chat(
+                                model=self.model_name,
+                                messages=cleaned_messages,
+                                tools=None,
+                                context_window=self.max_context_tokens if self.provider not in ("zai", "openrouter", "claude", "deepseek", "gemini", "xkiro", "wormsoft") else None,
+                                temperature=temp,
+                            ),
+                            lambda: self._stop_requested,
+                        ):
                             if self._stop_requested:
-                                try:
-                                    fallback_stream.close()
-                                except Exception:
-                                    pass
                                 self.repair_history()
                                 return
                             content_chunk = chunk.get("content", "")
