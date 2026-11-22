@@ -81,7 +81,7 @@ RESUME_NOTE = ("[Argent: соединение оборвалось на этом
                "не повторяй написанное, не извиняйся и не пересказывай начало.]")
 
 
-def _provider_stream(open_stream, stopped):
+def _provider_stream(open_stream, stopped, on_stop=None):
     """Yield a provider's chunks so a stop ends even a silent request at once.
 
     Both halves of a provider call can block on the network: `open_stream()` —
@@ -124,6 +124,8 @@ def _provider_stream(open_stream, stopped):
                 close_stream(stream)
                 return
             for item in stream:
+                if cancel.is_set():
+                    break
                 events.put(("chunk", item))
             events.put(("end", None))
         except BaseException as exc:   # delivered to the turn, not swallowed
@@ -146,6 +148,11 @@ def _provider_stream(open_stream, stopped):
             except queue.Empty:
                 if stopped():
                     cancel.set()
+                    if on_stop:
+                        try:
+                            on_stop()
+                        except Exception:
+                            pass
                     yield {}
                     return
                 continue
@@ -157,6 +164,11 @@ def _provider_stream(open_stream, stopped):
                 raise item
     finally:
         cancel.set()
+        if on_stop:
+            try:
+                on_stop()
+            except Exception:
+                pass
         stream = active.get("stream")
         if stream is not None:
             # Closing a socket can block in a provider's SDK; the turn is already
@@ -885,6 +897,14 @@ When solving non-trivial problems, formulating plans, or taking actions:
     def request_stop(self) -> None:
         """Request the active turn/tool execution to abort gracefully (like Ctrl+C)."""
         self._stop_requested = True
+        active_provider = getattr(self, "_active_provider", None)
+        if active_provider is not None:
+            abort = getattr(active_provider, "abort", None)
+            if callable(abort):
+                try:
+                    abort()
+                except Exception:
+                    pass
         try:
             from src.agent.service_llm import request_cancel
             request_cancel()
@@ -1086,7 +1106,11 @@ When solving non-trivial problems, formulating plans, or taking actions:
         by the safety checkpoint taken before the first edit (see _maybe_turn_checkpoint)."""
         import copy
         rec: Dict[str, Any] = {"text": user_text, "messages": None, "head": None, "edited": False,
-                               "checkpoint": None, "clean_start": False, "skip_reason": None}
+                               "checkpoint": None, "clean_start": False, "skip_reason": None,
+                               # Where the conversation stood before this turn. The
+                               # messages are a deep copy in memory; this index lets
+                               # a saved session rebuild that copy after a restart.
+                               "before_count": len(self.messages)}
         try:
             rec["messages"] = copy.deepcopy(self.messages)
         except Exception as e:
@@ -1104,6 +1128,62 @@ When solving non-trivial problems, formulating plans, or taking actions:
         """The conversation was replaced (cleared, loaded, compacted, rewound by other means):
         what the recorded turns started from no longer describes it."""
         getattr(self, "_turn_records", []).clear()
+
+    #: What survives a restart. The full pre-turn message copy is rebuilt from
+    #: `before_count`, so a session file does not carry a second transcript.
+    _REWIND_STATE_KEYS = ("text", "head", "edited", "checkpoint", "clean_start",
+                          "skip_reason", "before_count")
+
+    def export_rewind_state(self) -> Optional[Dict[str, Any]]:
+        """The last turn's rewind record in a JSON-safe form, for the session file."""
+        records = getattr(self, "_turn_records", None) or []
+        if not records:
+            return None
+        rec = records[-1]
+        if rec.get("messages") is None:
+            return None
+        state = {key: rec.get(key) for key in self._REWIND_STATE_KEYS}
+        # A checkpoint names a git ref that still exists after a restart; without
+        # one only the conversation can be returned, and the plan says so.
+        if not state.get("text") and not state.get("checkpoint"):
+            return None
+        return state
+
+    def restore_rewind_state(self, state: Optional[Dict[str, Any]]) -> bool:
+        """Rebuild "back to before the last message" from a saved session.
+
+        The pre-turn copy is `messages[:before_count]` when that still lines up
+        with the saved transcript. History trimming may have moved the start of
+        the conversation since then, so the text of the turn is the fallback: the
+        record is anchored at the last user message that carries it.
+        """
+        if not isinstance(state, dict) or not state:
+            return False
+        text = str(state.get("text") or "")
+        messages = getattr(self, "messages", None) or []
+        before = state.get("before_count")
+        index_ok = (isinstance(before, int) and 0 <= before < len(messages)
+                    and isinstance(messages[before], dict)
+                    and str(messages[before].get("content") or "") == text)
+        if not index_ok:
+            before = None
+            for idx in range(len(messages) - 1, -1, -1):
+                msg = messages[idx]
+                if (isinstance(msg, dict) and msg.get("role") == "user"
+                        and str(msg.get("content") or "") == text):
+                    before = idx
+                    break
+        if before is None:
+            return False
+        import copy
+        rec = {key: state.get(key) for key in self._REWIND_STATE_KEYS}
+        rec["before_count"] = before
+        try:
+            rec["messages"] = copy.deepcopy(messages[:before])
+        except Exception:
+            return False
+        self._turn_records = [rec]
+        return True
 
     def plan_last_turn_rewind(self) -> Dict[str, Any]:
         """What "back to before the last message" would do, without doing it.
@@ -1131,31 +1211,36 @@ When solving non-trivial problems, formulating plans, or taking actions:
                 "detail": "Файлы вернуть нельзя: " + (rec.get("skip_reason") or "для этого хода нет git-чекпоинта")
                           + ". Вернётся только диалог."}
 
-    def rewind_last_turn(self) -> Dict[str, Any]:
-        """Return the conversation AND the files to the moment before the last message.
+    def rewind_last_turn(self, files: bool = True) -> Dict[str, Any]:
+        """Return the conversation — and, unless `files` is false, the files.
 
         All-or-nothing on the part that can be refused: if git will not rewind (a real
         commit was made since, a merge is half done) nothing is touched. When there is
         simply no checkpoint to return the files to, the conversation still goes back and
-        the result says so. Consent is the caller's job."""
+        the result says so. Consent is the caller's job; `files=False` is the
+        "только чат" choice the button's dialog offers."""
         plan = self.plan_last_turn_rewind()
         if not plan.get("ok"):
             return plan
         rec = self._turn_records[-1]
+        files_mode = plan["files"] if (files or plan["files"] != "restore") else "kept"
         files_note = plan["detail"]
         if plan["files"] == "restore":
-            from src.agent.checkpoints import CheckpointError, rewind_to, rewind_to_base
-            try:
-                files_note = rewind_to(rec["checkpoint"]) if rec.get("checkpoint") else rewind_to_base(rec["head"])
-            except CheckpointError as e:
-                return {"ok": False, "error": f"Файлы не удалось вернуть, ничего не изменено: {e}"}
+            if not files:
+                files_note = "Файлы не тронуты: вернулся только диалог."
+            else:
+                from src.agent.checkpoints import CheckpointError, rewind_to, rewind_to_base
+                try:
+                    files_note = rewind_to(rec["checkpoint"]) if rec.get("checkpoint") else rewind_to_base(rec["head"])
+                except CheckpointError as e:
+                    return {"ok": False, "error": f"Файлы не удалось вернуть, ничего не изменено: {e}"}
         self.messages = rec["messages"]
         self._turn_records.pop()
         self._read_cache.clear()
         self._turn_checkpoint_done = False
         self._checkpoint_turn_indices = {sha: i for sha, i in self._checkpoint_turn_indices.items()
                                          if i < len(self.messages)}
-        return {"ok": True, "text": plan["text"], "files": plan["files"], "detail": files_note}
+        return {"ok": True, "text": plan["text"], "files": files_mode, "detail": files_note}
 
     def on_rewind(self, target_sha: str, label: str = "") -> None:
         """Synchronize in-memory agent state after a Git tree rewind."""
@@ -1686,6 +1771,7 @@ When solving non-trivial problems, formulating plans, or taking actions:
             self._log_turn_end("turn raised", f"{type(e).__name__}: {e}")
             raise
         finally:
+            self._active_provider = None
             try:
                 from argent.config import get_speculative_lookahead_enabled
                 if get_speculative_lookahead_enabled():
@@ -1791,6 +1877,8 @@ When solving non-trivial problems, formulating plans, or taking actions:
             self._log_turn_end("provider could not be created", str(e))
             yield {"type": "error", "content": f"Provider error: {e}"}
             return
+
+        self._active_provider = provider
 
         # Grammar-constrained steps: tiny models on Ollama get the step schema
         # enforced at the decoder level — malformed tool JSON becomes impossible.
@@ -2165,6 +2253,7 @@ When solving non-trivial problems, formulating plans, or taking actions:
                         format_schema=step_schema,
                     ),
                     lambda: self._stop_requested,
+                    on_stop=lambda: getattr(provider, "abort", lambda: None)(),
                 ):
                     if self._stop_requested:
                         self._log_turn_end("turn stopped by user request during stream")
@@ -2326,6 +2415,11 @@ When solving non-trivial problems, formulating plans, or taking actions:
                     lookahead_observer.flush()
                             
             except Exception as e:
+                if self._stop_requested:
+                    self._log_turn_end("turn stopped by user request during stream")
+                    yield {"type": "error", "content": "\n[System: Выполнение прервано пользователем (Ctrl+C / Telegram)]"}
+                    self.repair_history()
+                    return
                 error_str = str(e).lower()
                 if any(s in error_str for s in (
                     "does not support tools", "element type",
@@ -2355,6 +2449,7 @@ When solving non-trivial problems, formulating plans, or taking actions:
                                 temperature=temp,
                             ),
                             lambda: self._stop_requested,
+                            on_stop=lambda: getattr(provider, "abort", lambda: None)(),
                         ):
                             if self._stop_requested:
                                 self.repair_history()

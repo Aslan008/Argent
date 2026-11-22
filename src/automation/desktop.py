@@ -422,6 +422,23 @@ def _pick_among(matches, foreground: Optional[int] = None):
     return biggest, "largest"
 
 
+def choose_window(matches):
+    """(chosen, reason, candidates) for fuzzy matches, with no guessing across programs.
+
+    One match is the answer. Several windows of one program resolve to the one in
+    front (or the largest when nothing is focused). Several programs stay ambiguous
+    and `chosen` is None: the caller must hand the candidate list back so the next
+    call can name an HWND instead of starting the search over.
+    """
+    candidates = [win for win, _how in matches]
+    if not matches:
+        return None, "", []
+    if len(matches) == 1:
+        return matches[0], "", candidates
+    picked, reason = _pick_among(matches)
+    return picked, reason, candidates
+
+
 def _blit_screen_rect(left: int, top: int, width: int, height: int, mem_dc) -> bool:
     """Copy what is really on screen into `mem_dc` (fallback after a blank frame)."""
     user32 = ctypes.windll.user32
@@ -587,26 +604,22 @@ class DesktopAutomation:
                 return {"success": False,
                         "error": f"No visible window matches '{target}'.\n"
                                  + _describe_windows(cls.list_windows())}
-            if len(matches) > 1:
-                picked, chosen_reason = _pick_among(matches)
-                if picked is None:
-                    listing = "\n".join(
-                        f"- [HWND: {w['hwnd']}] [PID: {w['pid']}] \"{w['title']}\" "
-                        f"<{w.get('process') or 'unknown process'}> "
-                        f"({w['width']}x{w['height']} at {w['x']},{w['y']})"
-                        for w, _ in matches
-                    )
-                    return {
-                        "success": False,
-                        "candidates": [w for w, _ in matches],
-                        "error": (f"'{target}' matches {len(matches)} windows — pick one by HWND:\n{listing}"),
-                    }
-                win_info, chosen_how = picked
-                hwnd = win_info["hwnd"]
-                other_titles = [w["title"] for w, _ in matches if w["hwnd"] != hwnd]
-            else:
-                win_info, chosen_how = matches[0]
-                hwnd = win_info["hwnd"]
+            picked, chosen_reason, candidates = choose_window(matches)
+            if picked is None:
+                listing = "\n".join(
+                    f"- [HWND: {w['hwnd']}] [PID: {w['pid']}] \"{w['title']}\" "
+                    f"<{w.get('process') or 'unknown process'}> "
+                    f"({w['width']}x{w['height']} at {w['x']},{w['y']})"
+                    for w in candidates
+                )
+                return {
+                    "success": False,
+                    "candidates": candidates,
+                    "error": (f"'{target}' matches {len(candidates)} windows — pick one by HWND:\n{listing}"),
+                }
+            win_info, chosen_how = picked
+            hwnd = win_info["hwnd"]
+            other_titles = [w["title"] for w in candidates if w["hwnd"] != hwnd]
 
         user32 = ctypes.windll.user32
         gdi32 = ctypes.windll.gdi32

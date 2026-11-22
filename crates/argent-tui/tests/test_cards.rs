@@ -429,6 +429,20 @@ fn the_final_answer_header_carries_the_accent() {
     assert_eq!(buf[(x, y)].fg, p().accent);
 }
 
+#[test]
+fn a_wide_window_does_not_push_the_answer_off_the_left_margin() {
+    // The measure caps the line at ~104 columns, but the extra width has to become
+    // empty space on the RIGHT: a centred column left the answer hundreds of pixels
+    // away from the thought and cards above it (seen in a screenshot).
+    let mut app = premium_app();
+    app.messages.push(MessageItem::assistant("Готово.", ""));
+    let buf = draw(&app, 200, 20);
+    let header_x = col_of(&row(&buf, find(&buf, "✦ Argent")), "✦");
+    let body_x = col_of(&row(&buf, find(&buf, "Готово.")), "Готово.");
+    assert!(header_x <= 3, "заголовок ответа уехал на {header_x} колонок");
+    assert!(body_x <= 3, "текст ответа уехал на {body_x} колонок");
+}
+
 // ── changes and errors ───────────────────────────────────────────────────────
 
 #[test]

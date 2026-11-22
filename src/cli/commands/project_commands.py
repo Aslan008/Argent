@@ -88,6 +88,14 @@ def handle_cd(ctx: CommandContext) -> CommandResult:
         except Exception:
             pass
         print_system(f"Рабочая директория изменена: [bold green]{os.getcwd()}[/bold green]")
+        # The directory has its own history. Offer the chat that belongs to it now,
+        # while the move is still the thing the person is thinking about.
+        if getattr(ctx, "agent", None) is not None:
+            try:
+                from src.startup import offer_directory_session
+                offer_directory_session(ctx.agent)
+            except Exception as e:
+                print_error(f"Не удалось предложить прошлый чат этой директории: {e}")
     except Exception as e:
         print_error(f"Не удалось сменить директорию: {e}")
     return CommandResult.continue_loop()

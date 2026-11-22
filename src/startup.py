@@ -53,6 +53,9 @@ def console_io() -> StartupIO:
 RESTORE = "Продолжить прошлую сессию"
 KEEP_MEMORY = "Новый чат, но сохранить рабочую память проекта"
 CLEAN = "Начать с чистого листа (забыть всё выше)"
+# Offered after /cd, when the directory being entered has a chat of its own.
+OPEN_DIRECTORY_CHAT = "Открыть последний чат в этой директории"
+KEEP_CURRENT_CHAT = "Остаться в текущем чате"
 
 
 def carried_over_memory() -> list:
@@ -81,11 +84,80 @@ def carried_over_memory() -> list:
 
 
 def previous_session() -> Optional[dict]:
-    """The last saved session worth offering, or None."""
-    last = get_last_session()
+    """The last saved session worth offering, for the directory we are in.
+
+    A chat belongs to the project it was written in. Offering the global newest
+    one on every start meant a launch in an unrelated folder opened a
+    conversation about different files — and hid the chat that actually belonged
+    here. The no-argument call remains a fallback for front ends and tests that
+    patched the lookup before this filter existed.
+    """
+    try:
+        last = get_last_session(os.getcwd())
+    except TypeError:
+        last = get_last_session()
     if last and last.get("preview") and last.get("preview") != "[corrupted session]":
         return last
     return None
+
+
+def _save_before_switching(agent) -> None:
+    """Keep the conversation that is about to be replaced.
+
+    Restoring another directory's chat replaces `agent.messages` on the spot.
+    Autosave runs on a turn counter, so without this the chat being left could
+    vanish if it was younger than the next save tick.
+    """
+    messages = getattr(agent, "messages", None) or []
+    if not any(isinstance(m, dict) and m.get("role") == "user" for m in messages):
+        return
+    try:
+        from argent.config import get_provider
+        from argent.session import save_session
+
+        saved_id = save_session(
+            messages,
+            {"model": getattr(agent, "model_name", "unknown"), "provider": get_provider()},
+            session_id=getattr(agent, "session_id", None),
+        )
+        if saved_id:
+            agent.session_id = saved_id
+    except Exception:
+        pass
+
+
+def offer_directory_session(agent, io: Optional[StartupIO] = None) -> bool:
+    """After /cd: if this directory has a chat, offer to open it.
+
+    `previous_session()` already filters by the current directory, so this is
+    the same "continue where you left off" question the startup asks — asked
+    again at the moment the directory changes, when it is useful. Skipped for
+    scripted runs and when the chat is already the open one.
+    """
+    io = io or console_io()
+    if os.environ.get("ARGENT_NO_STARTUP_PROMPTS") == "1":
+        return False
+    last = previous_session()
+    if not last or last.get("id") == getattr(agent, "session_id", None):
+        return False
+    preview = " ".join(str(last.get("preview") or "").split())
+    if len(preview) > 70:
+        preview = preview[:67] + "…"
+    saved_time = (last.get("saved_at") or "")[:16]
+    where = Path(os.getcwd()).name
+    title = (f"В директории «{where}» есть сохранённый чат"
+             f"{(' от ' + saved_time) if saved_time else ''}: «{preview}». Открыть?")
+    try:
+        choice = questionary.select(
+            title, choices=[OPEN_DIRECTORY_CHAT, KEEP_CURRENT_CHAT],
+            default=OPEN_DIRECTORY_CHAT,
+        ).ask()
+    except (KeyboardInterrupt, EOFError):
+        choice = None
+    if choice != OPEN_DIRECTORY_CHAT:
+        return False
+    _save_before_switching(agent)
+    return restore_session(agent, last, io, replace=True)
 
 
 def offer_previous_context(agent, io: Optional[StartupIO] = None) -> None:
@@ -165,7 +237,7 @@ def restore_usage(saved: Optional[dict], io: Optional[StartupIO] = None) -> bool
         return False
 
 
-def restore_session(agent, meta: dict, io: Optional[StartupIO] = None) -> bool:
+def restore_session(agent, meta: dict, io: Optional[StartupIO] = None, replace: bool = False) -> bool:
     """Put a saved session back, telling the user what does NOT match.
 
     Restoring the messages is the easy half. The hard half is that the system
@@ -173,6 +245,9 @@ def restore_session(agent, meta: dict, io: Optional[StartupIO] = None) -> bool:
     conversation still talks about the old project's files — and the working
     memory in .argent/memory.json belongs to wherever you are standing now.
     Nothing downstream can detect that, so it has to be said here.
+
+    `replace` is for switching chats (`/cd`, `/load`): the restored dialogue
+    replaces the screen instead of being appended under the current one.
     """
     io = io or console_io()
     data = load_session(meta["id"])
@@ -208,11 +283,18 @@ def restore_session(agent, meta: dict, io: Optional[StartupIO] = None) -> bool:
             from argent.logger import get_logger
             get_logger("session").warning("repair_history during restore failed: %s", e)
 
+    # "Вернуться сюда" survives a restart: the record of the last turn (its text,
+    # the checkpoint taken before its first edit, and where in the conversation
+    # it began) travels with the session and is rebuilt against the repaired
+    # transcript, so `before_count` still points at the turn.
+    if hasattr(agent, "restore_rewind_state"):
+        agent.restore_rewind_state((data.get("state") or {}).get("rewind"))
+
     saved_time = (data.get("saved_at") or "")[:16]
     # The conversation itself goes back on the screen first, then the notes about it.
     try:
         from src.agent import history_replay
-        history_replay.show(agent.messages, replace=False, saved_at=saved_time)
+        history_replay.show(agent.messages, replace=replace, saved_at=saved_time)
     except Exception:
         pass
     io.system(f"Восстановлено {len(data['messages'])} сообщений "

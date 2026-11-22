@@ -1657,6 +1657,15 @@ class ReplBridge:
                 state["todos"] = json.dumps(snap, ensure_ascii=False)
         except Exception:
             pass
+        # "Вернуться сюда" is not a memory of one process: the last turn's text,
+        # checkpoint and starting index ride along, so the button still works
+        # after Argent is restarted and the session is restored.
+        try:
+            rewind = self.agent.export_rewind_state()
+            if rewind:
+                state["rewind"] = rewind
+        except Exception:
+            pass
         return state
 
     def _auto_save_session(self) -> None:

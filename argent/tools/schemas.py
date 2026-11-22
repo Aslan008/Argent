@@ -114,7 +114,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "list_desktop_windows",
-            "description": "List visible top-level windows (HWND, PID, title, geometry); use it to find the target for capture_desktop_window.",
+            "description": "List visible top-level windows (HWND, PID, title, geometry). desktop_inspect, desktop_act and capture_desktop_window accept a name directly; this is for the full list or an HWND.",
             "parameters": {
                 "type": "object",
                 "properties": {},
@@ -1371,15 +1371,16 @@ TOOL_SCHEMAS = [
             "description": (
                 "See another program's window as text (Windows UI Automation): its buttons, fields and labels, each "
                 "with an id like e3. action='windows' lists the windows, 'tree' shows one window's controls, "
-                "'find' filters them by words, 'wait' waits for a window or control to appear. Needs desktop "
-                "control switched on by the person; works only in programs they allowed. Always inspect before "
-                "desktop_act: its ids come from here."
+                "'find' filters them by words, 'wait' waits for a window or control to appear. A title "
+                "fragment, executable name or title words are enough; the window is brought to the front "
+                "automatically. Needs desktop control on. Always inspect before desktop_act: "
+                "its ids come from here."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["windows", "tree", "find", "wait"]},
-                    "window": {"type": "string", "description": "Part of the window title."},
+                    "window": {"type": "string", "description": "Title fragment, executable name ('chrome.exe', 'browser') or words from the title."},
                     "query": {"type": "string", "description": "For find/wait: words in a control's name, id or value."},
                     "role": {"type": "string", "description": "Optional control type filter: Button, Edit, CheckBox..."},
                     "timeout": {"type": "integer", "description": "For wait: seconds, up to 60 (default 10)."}
@@ -1395,11 +1396,11 @@ TOOL_SCHEMAS = [
             "description": (
                 "Act in another program's window: click, type, set a value, press keys, scroll, drag, "
                 "bring a window forward. Use element ids from the LATEST desktop_inspect; the answer "
-                "shows the window after the action, so check it before the next step. Every action goes "
-                "through the approval gate: in manual mode the person confirms each, in /vibe an ordinary "
-                "control runs while one named like Delete, Pay, Send or Удалить is refused. Never for "
-                "passwords, payments or security dialogs. Does nothing unless desktop control is on for "
-                "that program."
+                "shows the window after the action, so check it. The window comes to the front "
+                "automatically; capture=true adds a screenshot to the answer. Every action goes through "
+                "the approval gate: manual mode confirms each, /vibe runs ordinary controls but refuses "
+                "ones named Delete, Pay, Send or Удалить. Never for passwords, payments or security "
+                "dialogs. Needs desktop control on."
             ),
             "parameters": {
                 "type": "object",
@@ -1407,7 +1408,7 @@ TOOL_SCHEMAS = [
                     "action": {"type": "string",
                                "enum": ["click", "double_click", "right_click", "type", "set_value", "hotkey", "focus",
                                         "scroll", "drag"]},
-                    "window": {"type": "string", "description": "Part of the window title."},
+                    "window": {"type": "string", "description": "Title fragment, executable name ('chrome.exe', 'browser') or words from the title."},
                     "element": {"type": "string", "description": "Element id from desktop_inspect, e.g. e3."},
                     "text": {"type": "string", "description": "For type / set_value: the text."},
                     "keys": {"type": "string", "description": "For hotkey: e.g. ctrl+s, alt+f4, enter."},
@@ -1419,7 +1420,8 @@ TOOL_SCHEMAS = [
                     "to_element": {"type": "string", "description": "For drag: the element to drop it on."},
                     "to_x": {"type": "integer", "description": "For drag: screen x to drop at."},
                     "to_y": {"type": "integer", "description": "For drag: screen y to drop at."},
-                    "dry_run": {"type": "boolean", "description": "Report what would be pressed (control, rect, freshness) and do nothing. No approval needed."}
+                    "dry_run": {"type": "boolean", "description": "Report what would be pressed (control, rect, freshness) and do nothing. No approval needed."},
+                    "capture": {"type": "boolean", "description": "Also take a screenshot of the window after the action and attach it — one step instead of a separate capture_desktop_window call."}
                 },
                 "required": ["action", "window"]
             }

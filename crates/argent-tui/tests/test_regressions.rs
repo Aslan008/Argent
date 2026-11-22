@@ -606,3 +606,28 @@ fn regression_copying_an_answer_needs_no_visible_button() {
     );
     assert_eq!(app.last_assistant_code().as_deref(), Some("let x = 42;"));
 }
+
+#[test]
+fn regression_clear_erases_the_transcript_before_the_bridge_answers() {
+    // /clear resets the agent's messages in Python, but the blocks were drawn by
+    // this frontend. Without clearing them here the old chat stayed on screen
+    // under "История диалога очищена" and looked like nothing had happened.
+    use argent_tui::app::Submit;
+
+    let mut app = App::new();
+    app.messages.push(MessageItem::User("старый вопрос".into()));
+    app.messages.push(MessageItem::assistant("старый ответ", ""));
+    app.messages.push(MessageItem::Notice("шум".into()));
+    app.status.can_rewind = true;
+    app.message_queue.push(argent_tui::app::QueuedMessage::plain("в очереди"));
+
+    for command in ["/clear", "/reset", "/new"] {
+        app.messages.push(MessageItem::User("ещё сообщение".into()));
+        assert!(matches!(app.handle_local_command(command), Submit::Dispatch),
+                "{command} must still reach the Python handler");
+        assert!(app.messages.is_empty(), "{command} left the old transcript on screen");
+        assert!(app.message_queue.is_empty(), "{command} left the old queue");
+        assert!(!app.status.can_rewind, "{command} left a rewind button behind");
+        assert_eq!(app.scroll_offset, 0);
+    }
+}

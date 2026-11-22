@@ -25,7 +25,7 @@ fn matches(app: &App) -> Vec<String> {
     app.get_matched_completions().iter().map(|c| c.name.clone()).collect()
 }
 
-const COMMANDS: [&str; 6] = ["/help", "/history", "/model", "/mcp", "/memory", "/skill import"];
+const COMMANDS: [&str; 7] = ["/help", "/history", "/model", "/mcp", "/memory", "/skill import", "/provider"];
 
 #[test]
 fn the_popup_opens_on_a_slash_and_lists_what_matches() {
@@ -254,4 +254,47 @@ fn ctrl_a_selects_the_input_and_with_nothing_typed_the_conversation() {
     let mut empty = App::new();
     empty.select_all();
     assert!(empty.mouse_sel.is_none(), "an empty conversation has nothing to select");
+}
+
+// ── history recall vs. command completion ────────────────────────────────────
+
+#[test]
+fn a_command_in_the_history_does_not_stop_the_up_arrow_walk() {
+    let mut app = app_with(&COMMANDS);
+    app.input_history = vec![
+        "first message".to_string(),
+        "/provider".to_string(),
+        "second message".to_string(),
+    ];
+
+    assert!(app.history_prev());
+    assert_eq!(app.input, "second message");
+
+    assert!(app.history_prev());
+    assert_eq!(app.input, "/provider");
+    assert!(!app.show_completions, "recalling history must not open the command popup");
+    assert!(!app.show_file_completions);
+    assert!(!app.cycle_completion(false, true), "the popup has nothing to cycle");
+
+    assert!(app.history_prev());
+    assert_eq!(app.input, "first message");
+    assert!(!app.history_prev(), "the oldest entry ends the walk");
+}
+
+#[test]
+fn the_down_arrow_keeps_walking_forward_past_a_command() {
+    let mut app = app_with(&COMMANDS);
+    app.input_history = vec![
+        "/provider".to_string(),
+        "a message".to_string(),
+    ];
+
+    assert!(app.history_prev());
+    assert!(app.history_prev());
+    assert_eq!(app.input, "/provider");
+    assert!(!app.show_completions);
+
+    app.history_next();
+    assert_eq!(app.input, "a message");
+    assert!(!app.show_completions);
 }

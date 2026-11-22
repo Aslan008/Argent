@@ -62,6 +62,11 @@ def restore_session(agent, meta: dict) -> bool:
             from argent.logger import get_logger
             get_logger("session").warning("repair_history during restore failed: %s", e)
 
+    # "Вернуться сюда" survives a restart: rebuilt against the repaired transcript,
+    # so the saved `before_count`/text still anchor the last turn.
+    if hasattr(agent, "restore_rewind_state"):
+        agent.restore_rewind_state((data.get("state") or {}).get("rewind"))
+
     saved_time = (data.get("saved_at") or "")[:16]
     print_system(f"Восстановлено {len(data['messages'])} сообщений ({saved_time}).")
 
@@ -432,12 +437,18 @@ def handle_rewind(ctx: CommandContext) -> CommandResult:
                    category="session", is_prefix=True)
 def handle_back(ctx: CommandContext) -> CommandResult:
     """The button under the last message in the TUI sends this. One step per call, so
-    repeating it walks back through the conversation."""
+    repeating it walks back through the conversation.
+
+    The button asks what to undo: the conversation alone, or the conversation and the
+    files the turn changed. Restoring files is the part that cannot be taken back
+    cheaply, so it is never assumed when the person can be asked."""
     agent = ctx.agent
     tokens = ctx.user_input.strip()[len("/back"):].split()
     if "-h" in tokens or "--help" in tokens:
-        print_system("[bold]/back[/bold] — вернуть диалог И файлы к состоянию до последнего вашего сообщения.\n"
-                     "  /back      — с подтверждением\n  /back -y   — без подтверждения\n"
+        print_system("[bold]/back[/bold] — вернуть диалог к состоянию до последнего вашего сообщения.\n"
+                     "  /back        — спросить: только чат или чат и файлы\n"
+                     "  /back -y     — вернуть диалог И файлы без вопроса\n"
+                     "  /back --chat — вернуть только диалог, файлы не трогать\n"
                      "Правки отменяемого хода сохраняются в `git stash`. Повторный /back возвращает ещё на сообщение назад.")
         return CommandResult.continue_loop()
     if not hasattr(agent, "plan_last_turn_rewind"):
@@ -449,26 +460,56 @@ def handle_back(ctx: CommandContext) -> CommandResult:
         print_error(plan.get("error", "Возврат невозможен."))
         return CommandResult.continue_loop()
 
-    if "-y" not in tokens:
-        preview = " ".join((plan["text"] or "").split())
-        preview = preview if len(preview) <= 70 else preview[:67] + "…"
-        confirmed = False
-        try:
-            confirmed = questionary.confirm(f"Вернуться к состоянию до сообщения «{preview}»? {plan['detail']}", default=True).ask()
-        except Exception:
-            pass
-        if not confirmed:
-            print_system("Возврат отменён.")
-            return CommandResult.continue_loop()
+    preview = " ".join((plan["text"] or "").split())
+    preview = preview if len(preview) <= 70 else preview[:67] + "…"
 
-    result = agent.rewind_last_turn()
+    chat_only = "--chat" in tokens
+    with_files = "-y" in tokens or "--files" in tokens
+    if not chat_only and not with_files:
+        if plan.get("files") == "restore":
+            choices = [
+                "Только чат — файлы не трогать",
+                "Чат и файлы — откатить правки хода",
+                "Отмена",
+            ]
+            default = choices[0]
+            try:
+                choice = questionary.select(
+                    f"Вернуться к состоянию до сообщения «{preview}»? {plan['detail']}",
+                    choices=choices, default=default,
+                ).ask()
+            except (KeyboardInterrupt, EOFError):
+                choice = None
+            if choice == choices[0]:
+                chat_only = True
+            elif choice == choices[1]:
+                with_files = True
+            else:
+                print_system("Возврат отменён.")
+                return CommandResult.continue_loop()
+        else:
+            # Nothing to restore on disk: say why, and ask before doing the one thing left.
+            try:
+                confirmed = questionary.confirm(
+                    f"Вернуться к состоянию до сообщения «{preview}»? {plan['detail']}",
+                    default=True,
+                ).ask()
+            except Exception:
+                confirmed = False
+            if not confirmed:
+                print_system("Возврат отменён.")
+                return CommandResult.continue_loop()
+            chat_only = True
+
+    result = agent.rewind_last_turn(files=not chat_only)
     if not result.get("ok"):
         print_error(result.get("error", "Не удалось вернуться."))
         return CommandResult.continue_loop()
-    try:
-        clear_session_snapshots(session_id=getattr(agent, "session_id", "default") or "default")
-    except Exception:
-        pass
+    if result.get("files") == "restore":
+        try:
+            clear_session_snapshots(session_id=getattr(agent, "session_id", "default") or "default")
+        except Exception:
+            pass
     bridge = None
     if os.environ.get("ARGENT_TUI") == "1":
         try:

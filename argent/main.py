@@ -62,6 +62,15 @@ def _usage_snapshot() -> dict:
         return {}
 
 
+def _session_state(agent) -> dict:
+    """What is part of the conversation but not a message, for the session file."""
+    try:
+        rewind = agent.export_rewind_state()
+    except Exception:
+        rewind = None
+    return {"rewind": rewind} if rewind else {}
+
+
 def chat_allowed_tools() -> list:
     """The toolset for a regular chat turn: all available tools."""
     from argent.tools.schemas import get_available_tools
@@ -230,7 +239,7 @@ def main():
                     "model": agent.model_name,
                     "provider": get_provider(),
                 }, session_id=getattr(agent, "session_id", None),
-                    usage=_usage_snapshot())
+                    usage=_usage_snapshot(), state=_session_state(agent) or None)
             except Exception:
                 pass
 
@@ -689,7 +698,7 @@ def main():
                         "model": getattr(agent, "model_name", "unknown"),
                         "provider": get_provider(),
                     }, session_id=getattr(agent, "session_id", None),
-                        usage=_usage_snapshot())
+                        usage=_usage_snapshot(), state=_session_state(agent) or None)
                     if saved_id:
                         agent.session_id = saved_id
                 except Exception as e:
@@ -711,6 +720,11 @@ def main():
             except Exception:
                 pass
             print_system("\n[dim yellow]Ход прерван пользователем (Ctrl+C)[/dim yellow]")
+            if hasattr(agent, "request_stop"):
+                try:
+                    agent.request_stop()
+                except Exception:
+                    pass
             # Heal the history: an interrupted turn may have left tool_calls
             # without matching tool results, which would poison the next request.
             try:

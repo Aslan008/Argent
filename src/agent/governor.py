@@ -141,9 +141,11 @@ class _NoLease:
     def __exit__(self, *exc) -> None: ...
 
 
-def _acquire(lane: lanes.Lane, prio: int, label: str):
+def _acquire(lane: lanes.Lane, prio: int, label: str, cancel: Optional[threading.Event] = None):
     try:
-        return lane.acquire(prio, label, on_wait=_on_wait_note(label))
+        return lane.acquire(prio, label, cancel=cancel, on_wait=_on_wait_note(label))
+    except lanes.LaneCancelled:
+        raise
     except OSError as e:
         log.warning("lane %s cannot be used (%s): the request goes without it", lane.lane_id, e)
         return _NoLease()
@@ -318,6 +320,27 @@ def govern(provider):
         return provider
     inner_stream = provider.stream_chat
     inner_sync = provider.sync_chat
+    inner_abort = getattr(provider, "abort", None)
+
+    active_leases: list = []
+    leases_lock = threading.Lock()
+    active_cancel = threading.Event()
+
+    def abort():
+        active_cancel.set()
+        if inner_abort:
+            try:
+                inner_abort()
+            except Exception as e:
+                log.debug("inner_abort failed: %s", e)
+        with leases_lock:
+            held = list(active_leases)
+            active_leases.clear()
+        for lease in held:
+            try:
+                lease.release()
+            except Exception as e:
+                log.debug("lease.release on abort failed: %s", e)
 
     def stream_chat(model, messages, *args, **kwargs):
         backend = classify(provider.name, model)
@@ -332,12 +355,21 @@ def govern(provider):
                                         lambda: inner_stream(model, messages, *args, **kwargs))
             yield from chunks
             return
-        lease = _acquire(lane, prio, label)
+        active_cancel.clear()
+        try:
+            lease = _acquire(lane, prio, label, cancel=active_cancel)
+        except lanes.LaneCancelled:
+            return
+        with leases_lock:
+            active_leases.append(lease)
         try:
             _after_acquire(backend)
             with _hold(backend.lane_id):
                 yield from inner_stream(model, messages, *args, **kwargs)
         finally:
+            with leases_lock:
+                if lease in active_leases:
+                    active_leases.remove(lease)
             lease.release()
 
     def sync_chat(model, messages, *args, **kwargs):
@@ -363,13 +395,26 @@ def govern(provider):
                 lambda: inner_stream(model, messages, context_window=window, temperature=temperature))
             return "".join(str(c.get("content") or "") for c in chunks if isinstance(c, dict))
         _wait_for_calm(prio)
-        with _acquire(lane, prio, label):
+        active_cancel.clear()
+        try:
+            lease = _acquire(lane, prio, label, cancel=active_cancel)
+        except lanes.LaneCancelled:
+            return ""
+        with leases_lock:
+            active_leases.append(lease)
+        try:
             _after_acquire(backend)
             with _hold(backend.lane_id):
                 return inner_sync(model, messages, *args, **kwargs)
+        finally:
+            with leases_lock:
+                if lease in active_leases:
+                    active_leases.remove(lease)
+            lease.release()
 
     provider.stream_chat = stream_chat
     provider.sync_chat = sync_chat
+    provider.abort = abort
     provider._governed = True
     return provider
 

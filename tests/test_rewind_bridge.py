@@ -119,26 +119,53 @@ def test_the_button_asks_first_and_only_then_goes_back(setup):
         ask = next((e for e in events if e.get("type") == "select_request"), None)
         time.sleep(0.05)
     assert ask is not None, events
-    assert "поменяй app.py" in ask["title"] and "Да" in ask["options"]
+    assert "поменяй app.py" in ask["title"]
+    assert any("Только чат" in option for option in ask["options"]), ask["options"]
+    assert any("Чат и файлы" in option for option in ask["options"]), ask["options"]
     assert (repo / "app.py").read_text(encoding="utf-8") == "v2\n"       # nothing happened yet
 
-    bridge.reply_select(ask["id"], "Нет")
+    bridge.reply_select(ask["id"], "Отмена")
     end = time.time() + 20
     while time.time() < end and not any(e.get("type") == "done" for e in events):
         time.sleep(0.05)
     assert not [e for e in events if e.get("type") == "rewound"]
     assert (repo / "app.py").read_text(encoding="utf-8") == "v2\n"       # declined: untouched
 
-    run = events.clear()
+    events.clear()
     bridge.start_turn("/back")
     end = time.time() + 20
     ask = None
     while time.time() < end and ask is None:
         ask = next((e for e in events if e.get("type") == "select_request"), None)
         time.sleep(0.05)
-    bridge.reply_select(ask["id"], "Да")
+    bridge.reply_select(ask["id"], "Чат и файлы — откатить правки хода")
     end = time.time() + 20
     while time.time() < end and not any(e.get("type") == "rewound" for e in events):
         time.sleep(0.05)
     assert any(e.get("type") == "rewound" for e in events)
     assert (repo / "app.py").read_text(encoding="utf-8") == "v1\n"
+
+
+def test_the_button_can_return_only_the_conversation(setup):
+    repo, agent, bridge, events = setup
+    fake_turn(agent, repo, "поменяй app.py", ("app.py", "v2\n"))
+
+    events.clear()
+    bridge.start_turn("/back")
+    end = time.time() + 20
+    ask = None
+    while time.time() < end and ask is None:
+        ask = next((e for e in events if e.get("type") == "select_request"), None)
+        time.sleep(0.05)
+    assert ask is not None, events
+    bridge.reply_select(ask["id"], "Только чат — файлы не трогать")
+    end = time.time() + 20
+    while time.time() < end and not any(e.get("type") == "rewound" for e in events):
+        time.sleep(0.05)
+
+    rewound = [e for e in events if e.get("type") == "rewound"]
+    assert len(rewound) == 1
+    assert (repo / "app.py").read_text(encoding="utf-8") == "v2\n", "files must stay as the turn left them"
+    assert "только диалог" in rewound[0]["detail"]
+    assert not any(m.get("role") == "user" and m.get("content") == "поменяй app.py"
+                   for m in agent.messages)

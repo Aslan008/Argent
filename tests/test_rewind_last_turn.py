@@ -167,3 +167,61 @@ class TestRewindLastTurn:
         assert len(agent._turn_records) == agent.MAX_TURN_RECORDS
         agent.clear_history()
         assert agent.plan_last_turn_rewind()["ok"] is False
+
+    # -- the same turn, after a restart ------------------------------------------------
+
+    def _restarted(self, agent):
+        """A fresh agent holding the saved transcript, as startup.restore_session builds it."""
+        import copy
+
+        from argent.agent import ArgentAgent
+
+        fresh = ArgentAgent()
+        fresh.messages = copy.deepcopy(agent.messages)
+        return fresh
+
+    def test_rewind_state_round_trips_through_a_restarted_agent(self, agent, repo):
+        before = list(agent.messages)
+        start_turn(agent, "поправь app.py")
+        edit(agent, repo, "app.py", "v2\n")
+        finish_turn(agent)
+
+        state = agent.export_rewind_state()
+        assert state is not None and state["text"] == "поправь app.py"
+        # A clean tree needs no stash point: HEAD itself is the place to return to.
+        assert state["checkpoint"] or state["head"]
+        assert state["before_count"] == len(before)
+
+        fresh = self._restarted(agent)
+        assert fresh.plan_last_turn_rewind()["ok"] is False      # nothing in memory yet
+        assert fresh.restore_rewind_state(state)
+        plan = fresh.plan_last_turn_rewind()
+        assert plan["ok"] and plan["files"] == "restore"
+
+        result = fresh.rewind_last_turn(files=False)
+        assert result["ok"] and result["files"] == "kept"
+        assert fresh.messages == before
+        assert (repo / "app.py").read_text(encoding="utf-8") == "v2\n"
+
+    def test_the_saved_checkpoint_still_returns_files_after_a_restart(self, agent, repo):
+        start_turn(agent, "поправь app.py")
+        edit(agent, repo, "app.py", "v2\n")
+        finish_turn(agent)
+        state = agent.export_rewind_state()
+
+        fresh = self._restarted(agent)
+        assert fresh.restore_rewind_state(state)
+        result = fresh.rewind_last_turn()
+        assert result["ok"] and result["files"] == "restore"
+        assert (repo / "app.py").read_text(encoding="utf-8") == "v1\n"
+
+    def test_a_trimmed_transcript_still_finds_the_turn_by_its_text(self, agent, repo):
+        start_turn(agent, "поправь app.py")
+        finish_turn(agent)
+        state = agent.export_rewind_state()
+        fresh = self._restarted(agent)
+        # A message was prepended after the save (history trimming/compaction): the
+        # stored before_count no longer points at the turn, so the text must.
+        fresh.messages = [{"role": "system", "content": "s"}] + fresh.messages
+        assert fresh.restore_rewind_state(state)
+        assert fresh.plan_last_turn_rewind()["text"] == "поправь app.py"

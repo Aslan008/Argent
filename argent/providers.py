@@ -269,6 +269,10 @@ class LLMProvider(ABC):
     def stream_chat(self, model, messages, tools=None, context_window=None, temperature=None,
                     format_schema=None): ...
 
+    def abort(self) -> None:
+        """Abort in-flight generation or network streams for this provider, if any."""
+        pass
+
     def supports_constrained_decoding(self) -> bool:
         """Whether stream_chat can constrain output to a JSON schema (format_schema)."""
         return False
@@ -370,6 +374,25 @@ class OllamaProvider(LLMProvider):
             logger.warning("falling back to the default ollama client (%s); "
                            "a dropped connection will hang instead of failing", e)
             self._ollama = _ollama
+        self._active_stream = None
+        self._aborted = False
+
+    def abort(self) -> None:
+        self._aborted = True
+        stream = getattr(self, "_active_stream", None)
+        if stream is not None:
+            self._active_stream = None
+            try:
+                resp = getattr(stream, "response", None)
+                if resp is not None and hasattr(resp, "close") and callable(resp.close):
+                    resp.close()
+            except Exception as e:
+                logger.debug("Error closing ollama response on abort: %s", e)
+            try:
+                if hasattr(stream, "close") and callable(stream.close):
+                    stream.close()
+            except Exception as e:
+                logger.debug("Error closing ollama stream on abort: %s", e)
 
     @property
     def name(self) -> str:
@@ -502,11 +525,15 @@ class OllamaProvider(LLMProvider):
         if extra:
             kwargs.setdefault("options", {}).update(extra)
 
+        self._aborted = False
         try:
             response_stream = self._ollama.chat(**kwargs)
         except Exception as e:
+            if getattr(self, "_aborted", False):
+                return
             raise ProviderError(f"Ollama connection error: {e}", retryable=_is_transient_stream_error(e), original_error=e)
 
+        self._active_stream = response_stream
         # Ollama emits each tool call COMPLETE inside a chunk — it does not
         # stream them as deltas the way the OpenAI API does. So the index has to
         # count across the whole response: enumerate() restarted at 0 in every
@@ -521,6 +548,8 @@ class OllamaProvider(LLMProvider):
 
         try:
             for chunk in response_stream:
+                if getattr(self, "_aborted", False):
+                    break
                 msg = chunk.get("message", {})
                 tool_call_deltas = []
                 if "tool_calls" in msg:
@@ -546,11 +575,16 @@ class OllamaProvider(LLMProvider):
                                        "total": prompt + completion}
                 yield result
         except Exception as e:
+            if getattr(self, "_aborted", False):
+                return
             raise ProviderError(
                 _friendly_stream_error("ollama", e),
                 retryable=_is_transient_stream_error(e),
                 original_error=e,
             )
+        finally:
+            if getattr(self, "_active_stream", None) is response_stream:
+                self._active_stream = None
 
     def sync_chat(self, model, messages, temperature=0.3, json_format=False, timeout=None) -> str:
         # timeout is accepted for interface parity; a local Ollama rarely hangs
@@ -679,6 +713,33 @@ class OpenAICompatibleProvider(LLMProvider, ABC):
         self._api_key = api_key
         self._base_url = base_url
         self._default_headers = default_headers
+        self._active_client = None
+        self._active_stream = None
+        self._aborted = False
+
+    def abort(self) -> None:
+        self._aborted = True
+        client = getattr(self, "_active_client", None)
+        if client is not None:
+            self._active_client = None
+            try:
+                client.close()
+            except Exception as e:
+                logger.debug("Failed closing client on abort: %s", e)
+        stream = getattr(self, "_active_stream", None)
+        if stream is not None:
+            self._active_stream = None
+            try:
+                resp = getattr(stream, "response", None)
+                if resp is not None and hasattr(resp, "close") and callable(resp.close):
+                    resp.close()
+            except Exception as e:
+                logger.debug("Failed closing response on abort: %s", e)
+            try:
+                if hasattr(stream, "close") and callable(stream.close):
+                    stream.close()
+            except Exception as e:
+                logger.debug("Failed closing stream on abort: %s", e)
 
     def _get_client(self):
         kwargs = {"api_key": self._api_key, "base_url": self._base_url}
@@ -779,6 +840,7 @@ class OpenAICompatibleProvider(LLMProvider, ABC):
         # format_schema is ignored: OpenAI-compatible cloud endpoints use
         # native tool calling and don't need constrained step decoding.
         client = self._get_client()
+        self._active_client = client
         openai_tools = None
         if tools:
             openai_tools = [{"type": "function", "function": t["function"]} for t in tools]
@@ -901,54 +963,69 @@ class OpenAICompatibleProvider(LLMProvider, ABC):
             else:
                 kwargs["extra_body"] = extra_body
 
+        self._aborted = False
         try:
             response_stream = client.chat.completions.create(**kwargs)
         except self._openai.APIStatusError as e:
+            if getattr(self, "_aborted", False):
+                return
             self._handle_api_status_error(e)
         except Exception as e:
+            if getattr(self, "_aborted", False):
+                return
             raise ProviderError(f"{self.name.upper()} connection error: {e}",
                                 retryable=_is_transient_stream_error(e), original_error=e)
 
-        for chunk in self._guarded_stream(response_stream):
-            # Usage may arrive either as a trailing usage-only chunk (no
-            # choices) or attached to the final content chunk (OpenRouter/vLLM).
-            chunk_usage = getattr(chunk, "usage", None)
-            if not chunk.choices:
+        self._active_stream = response_stream
+        try:
+            for chunk in self._guarded_stream(response_stream):
+                if getattr(self, "_aborted", False):
+                    break
+                # Usage may arrive either as a trailing usage-only chunk (no
+                # choices) or attached to the final content chunk (OpenRouter/vLLM).
+                chunk_usage = getattr(chunk, "usage", None)
+                if not chunk.choices:
+                    if chunk_usage:
+                        yield {"content": "", "thinking": "", "tool_call_deltas": [],
+                               "usage": _parse_openai_usage(chunk_usage)}
+                    continue
+                choice = chunk.choices[0]
+                delta = choice.delta
+                tool_call_deltas = []
+                if getattr(delta, 'tool_calls', None):
+                    for tc in delta.tool_calls:
+                        tool_call_deltas.append({
+                            "index": tc.index,
+                            "id": getattr(tc, 'id', '') or "",
+                            "function_name_delta": getattr(tc.function, 'name', '') or "",
+                            "function_arguments_delta": getattr(tc.function, 'arguments', '') or "",
+                        })
+
+                result = {
+                    "content": delta.content or "",
+                    "thinking": getattr(delta, 'reasoning_content', '') or "",
+                    "tool_call_deltas": tool_call_deltas,
+                }
+
+                # Detect forced truncation: finish_reason="length" means the model
+                # was cut off by max_tokens, not because it finished naturally.
+                finish_reason = getattr(choice, 'finish_reason', None)
+                if finish_reason == "length":
+                    result["truncated"] = True
+
                 if chunk_usage:
-                    yield {"content": "", "thinking": "", "tool_call_deltas": [],
-                           "usage": _parse_openai_usage(chunk_usage)}
-                continue
-            choice = chunk.choices[0]
-            delta = choice.delta
-            tool_call_deltas = []
-            if getattr(delta, 'tool_calls', None):
-                for tc in delta.tool_calls:
-                    tool_call_deltas.append({
-                        "index": tc.index,
-                        "id": getattr(tc, 'id', '') or "",
-                        "function_name_delta": getattr(tc.function, 'name', '') or "",
-                        "function_arguments_delta": getattr(tc.function, 'arguments', '') or "",
-                    })
+                    result["usage"] = _parse_openai_usage(chunk_usage)
 
-            result = {
-                "content": delta.content or "",
-                "thinking": getattr(delta, 'reasoning_content', '') or "",
-                "tool_call_deltas": tool_call_deltas,
-            }
-
-            # Detect forced truncation: finish_reason="length" means the model
-            # was cut off by max_tokens, not because it finished naturally.
-            finish_reason = getattr(choice, 'finish_reason', None)
-            if finish_reason == "length":
-                result["truncated"] = True
-
-            if chunk_usage:
-                result["usage"] = _parse_openai_usage(chunk_usage)
-
-            yield result
+                yield result
+        finally:
+            if getattr(self, "_active_client", None) is client:
+                self._active_client = None
+            if getattr(self, "_active_stream", None) is response_stream:
+                self._active_stream = None
 
     def sync_chat(self, model, messages, temperature=0.3, json_format=False, timeout=None) -> str:
         client = self._get_client()
+        self._active_client = client
         kwargs = {
             "model": model,
             "messages": self._normalize_outgoing_messages(messages),
@@ -995,10 +1072,16 @@ class OpenAICompatibleProvider(LLMProvider, ABC):
         leaking a raw exception that surfaces as a frozen panel + double 'Error'."""
         try:
             for chunk in response_stream:
+                if getattr(self, "_aborted", False):
+                    return
                 yield chunk
         except self._openai.APIStatusError as e:
+            if getattr(self, "_aborted", False):
+                return
             self._handle_api_status_error(e)
         except Exception as e:
+            if getattr(self, "_aborted", False):
+                return
             raise ProviderError(
                 _friendly_stream_error(self.name, e),
                 retryable=_is_transient_stream_error(e), original_error=e,
@@ -1056,6 +1139,18 @@ class KoboldCPPProvider(OpenAICompatibleProvider):
 
     def __init__(self, base_url: str):
         super().__init__(api_key="dummy_key", base_url=base_url)
+
+    def abort(self) -> None:
+        super().abort()
+        try:
+            import urllib.request
+            base = (self._base_url or "").rstrip("/")
+            if base.endswith("/v1"):
+                base = base[:-3]
+            req = urllib.request.Request(f"{base}/api/extra/abort", data=b"", method="POST")
+            urllib.request.urlopen(req, timeout=0.5)
+        except Exception:
+            pass
 
     @property
     def name(self) -> str:
@@ -1691,6 +1786,25 @@ class ClaudeProvider(LLMProvider):
         self._api_key = api_key
         self._base_url = base_url
         self._workspace_id = (workspace_id or "").strip() or None
+        self._active_stream = None
+        self._aborted = False
+
+    def abort(self) -> None:
+        self._aborted = True
+        stream = getattr(self, "_active_stream", None)
+        if stream is not None:
+            self._active_stream = None
+            try:
+                resp = getattr(stream, "response", None)
+                if resp is not None and hasattr(resp, "close") and callable(resp.close):
+                    resp.close()
+            except Exception as e:
+                logger.debug("Failed closing claude response on abort: %s", e)
+            try:
+                if hasattr(stream, "close") and callable(stream.close):
+                    stream.close()
+            except Exception as e:
+                logger.debug("Failed closing claude stream on abort: %s", e)
 
     @property
     def name(self) -> str:
@@ -1938,6 +2052,7 @@ class ClaudeProvider(LLMProvider):
     def stream_chat(self, model, messages, tools=None, context_window=None, temperature=None,
                     format_schema=None):
         client = self._get_client()
+        self._active_client = client
         system_param, conv_messages = self._convert_messages(messages)
         anthropic_tools = self._convert_tools(tools)
 
@@ -1999,118 +2114,133 @@ class ClaudeProvider(LLMProvider):
             if top_k is not None and "top_k" in accepts:
                 kwargs["top_k"] = top_k
 
+        self._aborted = False
         try:
             response_stream = client.messages.create(**kwargs)
         except self._anthropic.APIStatusError as e:
+            if getattr(self, "_aborted", False):
+                return
             self._handle_api_status_error(e)
         except Exception as e:
+            if getattr(self, "_aborted", False):
+                return
             raise ProviderError(f"CLAUDE connection error: {e}", retryable=_is_transient_stream_error(e), original_error=e)
 
+        self._active_stream = response_stream
         prompt_tokens = 0
         cached_tokens = 0
         completion_tokens = 0
         active_tools = {}
         next_tool_call_idx = 0
 
-        for event in self._guarded_stream(response_stream):
-            etype = getattr(event, "type", "")
-            if etype == "message_start":
-                usage = getattr(getattr(event, "message", None), "usage", None)
-                if usage:
-                    prompt_tokens = getattr(usage, "input_tokens", 0) or 0
-                    cached_tokens = getattr(usage, "cache_read_input_tokens", 0) or 0
-            elif etype == "content_block_start":
-                cb = getattr(event, "content_block", None)
-                if cb and getattr(cb, "type", "") == "tool_use":
-                    tc_idx = next_tool_call_idx
-                    next_tool_call_idx += 1
-                    tool_id = getattr(cb, "id", "") or ""
-                    tool_name = getattr(cb, "name", "") or ""
-                    active_tools[getattr(event, "index", 0)] = {
-                        "id": tool_id,
-                        "name": tool_name,
-                        "tool_call_index": tc_idx,
-                        "args_emitted": False,
-                    }
-                    yield {
-                        "content": "",
-                        "thinking": "",
-                        "tool_call_deltas": [{
-                            "index": tc_idx,
+        try:
+            for event in self._guarded_stream(response_stream):
+                if getattr(self, "_aborted", False):
+                    break
+                etype = getattr(event, "type", "")
+                if etype == "message_start":
+                    usage = getattr(getattr(event, "message", None), "usage", None)
+                    if usage:
+                        prompt_tokens = getattr(usage, "input_tokens", 0) or 0
+                        cached_tokens = getattr(usage, "cache_read_input_tokens", 0) or 0
+                elif etype == "content_block_start":
+                    cb = getattr(event, "content_block", None)
+                    if cb and getattr(cb, "type", "") == "tool_use":
+                        tc_idx = next_tool_call_idx
+                        next_tool_call_idx += 1
+                        tool_id = getattr(cb, "id", "") or ""
+                        tool_name = getattr(cb, "name", "") or ""
+                        active_tools[getattr(event, "index", 0)] = {
                             "id": tool_id,
-                            "function_name_delta": tool_name,
-                            "function_arguments_delta": "",
-                        }],
-                    }
-            elif etype == "content_block_delta":
-                delta = getattr(event, "delta", None)
-                if delta:
-                    dtype = getattr(delta, "type", "")
-                    if dtype == "text_delta":
-                        yield {
-                            "content": getattr(delta, "text", "") or "",
-                            "thinking": "",
-                            "tool_call_deltas": [],
+                            "name": tool_name,
+                            "tool_call_index": tc_idx,
+                            "args_emitted": False,
                         }
-                    elif dtype == "thinking_delta":
-                        yield {
-                            "content": "",
-                            "thinking": getattr(delta, "thinking", "") or "",
-                            "tool_call_deltas": [],
-                        }
-                    elif dtype == "input_json_delta":
-                        partial = getattr(delta, "partial_json", "") or ""
-                        block_idx = getattr(event, "index", 0)
-                        tc_info = active_tools.get(block_idx)
-                        tc_idx = tc_info["tool_call_index"] if tc_info else 0
-                        if tc_info:
-                            tc_info["args_emitted"] = True
                         yield {
                             "content": "",
                             "thinking": "",
                             "tool_call_deltas": [{
                                 "index": tc_idx,
-                                "id": "",
-                                "function_name_delta": "",
-                                "function_arguments_delta": partial,
+                                "id": tool_id,
+                                "function_name_delta": tool_name,
+                                "function_arguments_delta": "",
                             }],
                         }
-            elif etype == "content_block_stop":
-                block_idx = getattr(event, "index", 0)
-                tc_info = active_tools.get(block_idx)
-                if tc_info and not tc_info.get("args_emitted"):
+                elif etype == "content_block_delta":
+                    delta = getattr(event, "delta", None)
+                    if delta:
+                        dtype = getattr(delta, "type", "")
+                        if dtype == "text_delta":
+                            yield {
+                                "content": getattr(delta, "text", "") or "",
+                                "thinking": "",
+                                "tool_call_deltas": [],
+                            }
+                        elif dtype == "thinking_delta":
+                            yield {
+                                "content": "",
+                                "thinking": getattr(delta, "thinking", "") or "",
+                                "tool_call_deltas": [],
+                            }
+                        elif dtype == "input_json_delta":
+                            partial = getattr(delta, "partial_json", "") or ""
+                            block_idx = getattr(event, "index", 0)
+                            tc_info = active_tools.get(block_idx)
+                            tc_idx = tc_info["tool_call_index"] if tc_info else 0
+                            if tc_info:
+                                tc_info["args_emitted"] = True
+                            yield {
+                                "content": "",
+                                "thinking": "",
+                                "tool_call_deltas": [{
+                                    "index": tc_idx,
+                                    "id": "",
+                                    "function_name_delta": "",
+                                    "function_arguments_delta": partial,
+                                }],
+                            }
+                elif etype == "content_block_stop":
+                    block_idx = getattr(event, "index", 0)
+                    tc_info = active_tools.get(block_idx)
+                    if tc_info and not tc_info.get("args_emitted"):
+                        yield {
+                            "content": "",
+                            "thinking": "",
+                            "tool_call_deltas": [{
+                                "index": tc_info["tool_call_index"],
+                                "id": "",
+                                "function_name_delta": "",
+                                "function_arguments_delta": "{}",
+                            }],
+                        }
+                elif etype == "message_delta":
+                    delta = getattr(event, "delta", None)
+                    stop_reason = getattr(delta, "stop_reason", None)
+                    truncated = (stop_reason == "max_tokens")
+                    usage = getattr(event, "usage", None)
+                    if usage:
+                        completion_tokens = getattr(usage, "output_tokens", 0) or 0
                     yield {
                         "content": "",
                         "thinking": "",
-                        "tool_call_deltas": [{
-                            "index": tc_info["tool_call_index"],
-                            "id": "",
-                            "function_name_delta": "",
-                            "function_arguments_delta": "{}",
-                        }],
+                        "tool_call_deltas": [],
+                        "truncated": truncated,
+                        "usage": {
+                            "prompt": prompt_tokens,
+                            "completion": completion_tokens,
+                            "total": prompt_tokens + completion_tokens,
+                            "cached": cached_tokens,
+                        },
                     }
-            elif etype == "message_delta":
-                delta = getattr(event, "delta", None)
-                stop_reason = getattr(delta, "stop_reason", None)
-                truncated = (stop_reason == "max_tokens")
-                usage = getattr(event, "usage", None)
-                if usage:
-                    completion_tokens = getattr(usage, "output_tokens", 0) or 0
-                yield {
-                    "content": "",
-                    "thinking": "",
-                    "tool_call_deltas": [],
-                    "truncated": truncated,
-                    "usage": {
-                        "prompt": prompt_tokens,
-                        "completion": completion_tokens,
-                        "total": prompt_tokens + completion_tokens,
-                        "cached": cached_tokens,
-                    },
-                }
+        finally:
+            if getattr(self, "_active_client", None) is client:
+                self._active_client = None
+            if getattr(self, "_active_stream", None) is response_stream:
+                self._active_stream = None
 
     def sync_chat(self, model, messages, temperature=0.3, json_format=False, timeout=None) -> str:
         client = self._get_client()
+        self._active_client = client
         model = self._request_model(model)
         system_param, conv_messages = self._convert_messages(messages)
         kwargs = {
@@ -2152,10 +2282,16 @@ class ClaudeProvider(LLMProvider):
     def _guarded_stream(self, response_stream):
         try:
             for chunk in response_stream:
+                if getattr(self, "_aborted", False):
+                    return
                 yield chunk
         except self._anthropic.APIStatusError as e:
+            if getattr(self, "_aborted", False):
+                return
             self._handle_api_status_error(e)
         except Exception as e:
+            if getattr(self, "_aborted", False):
+                return
             raise ProviderError(
                 _friendly_stream_error(self.name, e),
                 retryable=_is_transient_stream_error(e),

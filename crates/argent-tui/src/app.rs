@@ -2527,6 +2527,31 @@ impl App {
         self.dirty.set(true);
     }
 
+    /// A brand-new chat on the screen: no transcript, no folds, no queue, nothing
+    /// left to go back to. `/clear`, `/reset` and `/new` are still dispatched to the
+    /// bridge so the agent's own history is reset too; this is only the part the
+    /// Python side cannot touch.
+    pub fn clear_conversation(&mut self) {
+        self.finish_streams();
+        self.messages.clear();
+        self.fold_clear();
+        self.scroll_anchor.set(None);
+        self.view_cache.borrow_mut().clear();
+        self.mouse_sel = None;
+        self.selecting = false;
+        self.clear_selection();
+        self.focus_idx = None;
+        self.focus_pinned = false;
+        self.message_queue.clear();
+        self.queue_edit = None;
+        self.queue_scroll = 0;
+        self.status.can_rewind = false;
+        self.scroll_offset = 0;
+        self.overscroll = 0;
+        self.auto_scroll = true;
+        self.dirty.set(true);
+    }
+
     /// Put a saved conversation back on the screen.
     ///
     /// The blocks are added as finished items. Nothing here touches the turn state (`is_busy`,
@@ -3294,6 +3319,14 @@ impl App {
         let mut parts = trimmed.splitn(2, char::is_whitespace);
         let cmd = parts.next().unwrap_or("");
         let rest = parts.next().unwrap_or("").trim();
+
+        // A new chat must look new. The Python handler resets the agent's messages,
+        // but it cannot remove the blocks this frontend drew: without this the old
+        // transcript stayed on screen under the "history cleared" notice.
+        if matches!(cmd, "/clear" | "/reset" | "/new") {
+            self.clear_conversation();
+            return Submit::Dispatch;
+        }
 
         // The switch for the fold: on by default, because a chat that reads as question and
         // answer is what the person has to scroll through; off while working on Argent
@@ -4547,7 +4580,12 @@ impl App {
             self.input = hist_entry.clone();
             self.cursor_pos = self.input.chars().count();
             self.collapse_selection();
-            self.check_completions();
+            // A recalled line is history, not typing: opening command completion
+            // here made the popup eat the NEXT Up/Down, so a `/command` in the
+            // history ended the walk (and looked like history had stopped).
+            self.completion_cycle = None;
+            self.show_completions = false;
+            self.show_file_completions = false;
         }
         true
     }
@@ -4566,7 +4604,10 @@ impl App {
                 self.cursor_pos = self.input.chars().count();
                 self.collapse_selection();
             }
-            self.check_completions();
+            // Same rule as history_prev: the popup must not take the next arrow.
+            self.completion_cycle = None;
+            self.show_completions = false;
+            self.show_file_completions = false;
         }
     }
 

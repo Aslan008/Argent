@@ -115,3 +115,24 @@ def test_a_stream_error_reaches_the_turn():
 
     with pytest.raises(ValueError, match="backend exploded"):
         next(_provider_stream(open_stream, lambda: False))
+
+
+def test_on_stop_called_when_stopped():
+    on_stop_called = threading.Event()
+    stop = threading.Event()
+    stream = _BlockingStream()
+
+    def press_ctrl_c():
+        assert stream.entered.wait(2)
+        stop.set()
+
+    threading.Thread(target=press_ctrl_c, daemon=True).start()
+    chunks = _provider_stream(
+        lambda: stream,
+        stop.is_set,
+        on_stop=on_stop_called.set,
+    )
+    first = next(chunks)
+    assert first == {}
+    assert on_stop_called.wait(1.0), "on_stop was not invoked on stop"
+    chunks.close()

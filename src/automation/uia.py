@@ -123,17 +123,60 @@ def windows() -> List[WindowInfo]:
     return out
 
 
+def _window_rows(items: List[WindowInfo]) -> List[dict]:
+    """The shape `desktop.match_windows` expects, so both tools resolve names the same way."""
+    return [{"hwnd": w.hwnd, "title": w.title, "pid": w.pid, "process": w.process,
+             "x": w.rect[0], "y": w.rect[1], "width": w.rect[2], "height": w.rect[3]}
+            for w in items]
+
+
+def _matches(items: List[WindowInfo], target: str):
+    """(WindowInfo, how) pairs for a name: exact title, fragment, executable or word overlap."""
+    from src.automation.desktop import match_windows
+
+    by_hwnd = {w.hwnd: w for w in items}
+    out = []
+    for win, how in match_windows(_window_rows(items), target):
+        info = by_hwnd.get(int(win["hwnd"]))
+        if info is not None:
+            out.append((info, how))
+    return out
+
+
 def find_window(target) -> Optional[WindowInfo]:
-    """By handle (an int, or digits) or by part of the title (the topmost match in z-order wins)."""
+    """By handle (an int, or digits), exact title, fragment, executable name or word overlap.
+
+    The same identity rules as `capture_desktop_window` apply, so 'browser' reaches
+    Chrome even though its title is the page, and 'inventory menu' can reach
+    'Inventory — main window'. Several windows of ONE program resolve to the one in
+    front (or the largest); several different programs stay unresolved and the
+    caller should show the candidates instead of guessing.
+    """
+    from src.automation.desktop import choose_window
+
     items = windows()
     text = str(target or "").strip()
     if not text:
         return None
     if text.isdigit():
         return next((w for w in items if w.hwnd == int(text)), None)
-    low = text.lower()
-    exact = [w for w in items if w.title.lower() == low]
-    return (exact or [w for w in items if low in w.title.lower()] or [None])[0]
+    picked, _reason, _candidates = choose_window(_matches(items, text))
+    return picked[0] if picked else None
+
+
+def window_candidates(target) -> List[WindowInfo]:
+    """Every window the name could mean, for an ambiguity message that ends the search.
+
+    A miss that says only "not found" costs another `list_desktop_windows` round trip;
+    returning the candidates lets the next call name one by HWND immediately.
+    """
+    text = str(target or "").strip()
+    if not text:
+        return []
+    items = windows()
+    if text.isdigit():
+        return [w for w in items if w.hwnd == int(text)]
+    return [w for w, _how in _matches(items, text)]
 
 
 def _control_for(window: WindowInfo):

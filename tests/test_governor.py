@@ -304,3 +304,66 @@ def test_a_broken_lane_never_fails_the_request(monkeypatch):
         assert len(list(p.stream_chat("m", []))) == 3
     with governor.slot(LOCAL, "x"):
         pass
+
+
+def test_abort_releases_held_lease_immediately():
+    """provider.abort() must release lane tickets at once so next prompt is not queued."""
+    stream_running = threading.Event()
+    unblock_stream = threading.Event()
+
+    class _HangingProvider(FakeProvider):
+        def stream_chat(self, *a, **k):
+            stream_running.set()
+            unblock_stream.wait(5.0)
+            yield {"content": "done"}
+
+    p = governor.govern(_HangingProvider())
+    gen = p.stream_chat("m", [])
+
+    def read_first():
+        next(gen, None)
+
+    t = threading.Thread(target=read_first, daemon=True)
+    t.start()
+    assert stream_running.wait(2.0), "stream did not start"
+    assert len(tickets()) == 1, "lane ticket was not held"
+
+    # Now abort
+    p.abort()
+    assert len(tickets()) == 0, "lane ticket was not unlinked on abort"
+    unblock_stream.set()
+    t.join(2.0)
+
+
+def test_abort_unblocks_waiting_acquire_immediately():
+    """provider.abort() unblocks a request waiting in lane queue and deletes its ticket."""
+    held_lane = lanes.Lane(LOCAL.lane_id, 1)
+    # Fill the capacity with a blocker lease
+    blocker = held_lane.acquire(P_INTERACTIVE, "blocker")
+    try:
+        p = governor.govern(FakeProvider())
+        gen = p.stream_chat("m", [])
+
+        started = threading.Event()
+
+        def consumer():
+            started.set()
+            next(gen, None)
+
+        t = threading.Thread(target=consumer, daemon=True)
+        t.start()
+        assert started.wait(2.0)
+        time.sleep(0.1)
+
+        # There are 2 tickets now: blocker holding, p waiting
+        assert len(tickets()) == 2
+
+        # Abort p
+        p.abort()
+        t.join(2.0)
+        assert not t.is_alive(), "consumer did not return after abort"
+
+        # Only blocker ticket remains
+        assert len(tickets()) == 1
+    finally:
+        blocker.release()

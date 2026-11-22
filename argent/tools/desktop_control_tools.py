@@ -34,6 +34,33 @@ def _store(obs) -> None:
     _LAST[obs.window.hwnd] = obs
 
 
+def _window_not_found(target: str) -> str:
+    """A miss must end the search, not start another round trip.
+
+    `desktop_inspect` accepts the words a person uses — an executable name, a title
+    fragment, several words from the title. When that still names more than one
+    program, the answer lists them so the next call can pass an HWND.
+    """
+    from src.automation import uia
+    candidates = uia.window_candidates(target)
+    if not candidates:
+        return f"Error: no visible window matching '{target}'."
+    if len(candidates) == 1:
+        return f"Error: no visible window matching '{target}'."
+    listing = "\n".join(
+        f"- [HWND: {w.hwnd}] \"{w.title}\" <{w.process or 'pid ' + str(w.pid)}>"
+        for w in candidates[:12])
+    return (f"Error: '{target}' matches {len(candidates)} different windows — say which one by HWND:\n"
+            f"{listing}")
+
+
+def _focus_note(info, focused: bool) -> str:
+    if focused:
+        return f"[window '{info.title}' brought to the front]"
+    return (f"[warning: could not bring '{info.title}' to the front; the controls were read without "
+            f"changing focus]")
+
+
 def desktop_inspect(action: str = "windows", window: str = "", query: str = "", role: str = "",
                     timeout: int = 10) -> str:
     from src.automation import desktop_guard, uia
@@ -54,20 +81,32 @@ def desktop_inspect(action: str = "windows", window: str = "", query: str = "", 
         if action not in ("tree", "find", "wait"):
             return "Error: action must be one of: windows, tree, find, wait."
         if not window.strip():
-            return "Error: window is required (part of its title; see action='windows')."
+            return "Error: window is required (part of its title, its executable name, or words from it)."
 
         deadline = time.monotonic() + max(1, min(int(timeout or 10), 60))
         info = uia.find_window(window)
         while info is None and action == "wait" and time.monotonic() < deadline:
+            # An existing ambiguity will not become clear by waiting.
+            if len(uia.window_candidates(window)) > 1:
+                break
             time.sleep(0.4)
             info = uia.find_window(window)
         if info is None:
-            return f"Error: no visible window matching '{window}'."
+            return _window_not_found(window)
         verdict = desktop_guard.check_window(info.process, info.title,
                                             desktop_guard.allowed_apps() or None)
         if not verdict:
             desktop_guard.audit("observe_refused", window=info.title, process=info.process, reason=verdict.reason)
             return f"Refused: {verdict.reason}."
+
+        # Inspecting is the step before acting: the window has to be the one that
+        # receives input, or the next call starts with "could not bring it to the
+        # front". Bring it forward here so the person sees what is being examined
+        # and the ids belong to a window that can actually be clicked.
+        try:
+            focused = uia.bring_to_front(info)
+        except Exception:
+            focused = False
 
         if action == "wait" and query.strip():
             while True:
@@ -88,8 +127,8 @@ def desktop_inspect(action: str = "windows", window: str = "", query: str = "", 
                         f"{len(obs.elements)} controls).")
             shown = uia.Observation(number=obs.number, window=obs.window, elements=hits[:40],
                                     truncated=len(hits) > 40)
-            return uia.render(shown)
-        return uia.render(obs)
+            return _focus_note(info, focused) + "\n" + uia.render(shown)
+        return _focus_note(info, focused) + "\n" + uia.render(obs)
     except uia.UiaUnavailable as e:
         return f"Error: {e}"
     except Exception as e:
@@ -131,7 +170,7 @@ def _inside(rect, point) -> bool:
 
 def desktop_act(action: str = "click", window: str = "", element: str = "", text: str = "", keys: str = "",
                 x: int = -1, y: int = -1, direction: str = "down", amount: int = 3, to_element: str = "",
-                to_x: int = -1, to_y: int = -1, dry_run: bool = False) -> str:
+                to_x: int = -1, to_y: int = -1, dry_run: bool = False, capture: bool = False) -> str:
     from argent.approval import request_approval
     from src.automation import desktop_guard, uia
 
@@ -156,7 +195,7 @@ def desktop_act(action: str = "click", window: str = "", element: str = "", text
     try:
         info = uia.find_window(window)
         if info is None:
-            return f"Error: no visible window matching '{window}'."
+            return _window_not_found(window)
         obs = _LAST.get(info.hwnd)
         elem = None
         point = None
@@ -341,7 +380,23 @@ def desktop_act(action: str = "click", window: str = "", element: str = "", text
         time.sleep(0.3)
         fresh = uia.observe(info)
         _store(fresh)
-        return f"Done: {description} ({detail}).\n" + uia.render(fresh, limit=60)
+        result = f"Done: {description} ({detail}).\n" + uia.render(fresh, limit=60)
+        if capture:
+            # One step instead of two: the picture of what the action actually did,
+            # in the same answer as the fresh control tree.
+            try:
+                from argent.tools.desktop_tools import _capture_report, _maybe_auto_attach
+                from src.automation.desktop import DesktopAutomation
+
+                shot = DesktopAutomation.capture_window(info.hwnd)
+                if shot.get("success"):
+                    result += ("\n\n" + _capture_report(shot, "window")
+                               + _maybe_auto_attach(shot, f"Window '{info.title}'"))
+                else:
+                    result += f"\n\nScreenshot not taken: {shot.get('error', 'unknown error')}"
+            except Exception as e:
+                result += f"\n\nScreenshot not taken: {e}"
+        return result
     except uia.UiaUnavailable as e:
         return f"Error: {e}"
     except Exception as e:

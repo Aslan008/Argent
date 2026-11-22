@@ -50,17 +50,17 @@ const INDENT: usize = 2;
 /// Where a line of prose stops being comfortable.
 ///
 /// A 2560 px window fits ~150 characters, and a paragraph stretched that far is
-/// hard to track back to the next line: the eye loses its place. Text is set to
-/// this measure and the column is centred, so the extra width becomes margin
-/// instead of line length.
+/// hard to track back to the next line: the eye loses its place. The text is set
+/// to this measure, but the column stays on the left margin — an answer has to
+/// begin under the thought and the cards that led to it. Centring the column made
+/// exactly that answer jump hundreds of pixels to the right on a wide window while
+/// everything above it stayed at the edge (seen in a screenshot).
 const MEASURE: u16 = 104;
 
 /// The type column at `width`: (left offset, text width).
 fn text_geometry(width: u16) -> (usize, u16) {
     let avail = width.saturating_sub(INDENT as u16 + 1).max(8);
-    let measure = avail.min(MEASURE);
-    let pad = INDENT + ((avail - measure) / 2) as usize;
-    (pad, measure)
+    (INDENT, avail.min(MEASURE))
 }
 
 #[cfg(test)]
@@ -68,12 +68,12 @@ mod measure_tests {
     use super::*;
 
     #[test]
-    fn prose_is_capped_and_centred_on_a_wide_window() {
+    fn prose_is_capped_on_a_wide_window_but_stays_on_the_left_margin() {
         let (pad, inner) = text_geometry(200);
         assert_eq!(inner, MEASURE, "ширина строки не капнута");
-        assert!(pad > INDENT, "колонка не центрирована: отступ {pad}");
-        // Центр: слева и справа одинаково.
-        assert_eq!(pad, 200 - pad - inner as usize, "колонка не по центру");
+        assert_eq!(pad, INDENT, "ответ уехал от левого края на {pad} колонок");
+        // Свободное место остаётся справа, а не сдвигает колонку.
+        assert!(pad + inner as usize <= 200);
     }
 
     #[test]

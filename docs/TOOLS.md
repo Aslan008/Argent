@@ -6,7 +6,7 @@
 
 60 tools in 10 groups. The model is given one line per tool; the long form — `ops` for rooms, the checks `wait_heartbeat` accepts, the operators `search_web` understands — lives in `skills/argent-tools-reference/SKILL.md` and is read with `read_skill`.
 
-Total description budget: **16766 characters** (paid in every request; `tests/test_tool_contracts.py` keeps it from growing).
+Total description budget: **17477 characters** (paid in every request; `tests/test_tool_contracts.py` keeps it from growing).
 
 ## files (10)
 
@@ -103,14 +103,14 @@ Total description budget: **16766 characters** (paid in every request; `tests/te
 | `desktop_act` | Act in another program's window: click, type, set a value, press keys, scroll, drag, bring a window forward. | `action`, `window` |
 | `desktop_inspect` | See another program's window as text (Windows UI Automation): its buttons, fields and labels, each with an id like e3. | `action` |
 | `get_clipboard_image` | Retrieve an image or screenshot currently stored in the system clipboard (e.g. | — |
-| `list_desktop_windows` | List visible top-level windows (HWND, PID, title, geometry); use it to find the target for capture_desktop_window. | — |
+| `list_desktop_windows` | List visible top-level windows (HWND, PID, title, geometry). | — |
 | `view_image` | LOOK at an image file — a screenshot, a mockup, a diagram, a photo the user pointed at. | `path` |
 
 ## integrations (7)
 
 | tool | what it does | required |
 |---|---|---|
-| `calculate` | Evaluates exact arithmetic or symbolic math expressions (e.g. | `expression` |
+| `calculate` | Evaluates a math expression and returns '<expr> = <result>' (or 'Error: ...'). | `expression` |
 | `call_mcp_tool` | Call a tool on an external MCP server (Unity, GitHub, Slack…), listed in MCP SERVERS below. | `server_name`, `tool_name` |
 | `filter_new_items` | Filter a list of items (URLs, IDs, or titles) to return only those not previously reported by this automated or… | `items` |
 | `list_mcp_tools` | Look up what an MCP server can do. | — |
