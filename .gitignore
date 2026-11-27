@@ -120,3 +120,7 @@ leeth3_data/*
 !leeth3_data/review_rejects.json
 data-gym-cache/
 *.argent_test_out.txt
+
+# Local browser profile, debug screenshots & ad-hoc scripts
+.brave_persist/
+visuals/browser_*.png
