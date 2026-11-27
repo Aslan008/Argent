@@ -219,6 +219,21 @@ Integrate external tools and resources seamlessly. Argent supports **stdio**, **
 
 A server being `RUNNING` and the model being able to reach it are two independent switches, and both read as ON — so `/mcp` says out loud when they disagree.
 
+### 🔄 Bidirectional Agent & CLI Integration (`--mcp`, `--ask`, `consult_external_agent`)
+Argent works both as an MCP server for external orchestrators and as a caller of external CLI agents:
+- **`argent --mcp`** — runs a stdio JSON-RPC 2.0 MCP server (`argent_ask`, `argent_sessions`, `argent_run_room`) with `readonly` mode by default, explicit `edit` + `allowed_paths`, `ARGENT_CALL_DEPTH` recursion guard, and effort/turn limits configurable in Thinking Studio.
+- **`argent --ask "..."`** — one-shot non-interactive CLI mode for scripts and external tools.
+- **`consult_external_agent`** (on demand via `load_tools("agents")`) — consults `claude`, `codex`, or `gemini` CLI from inside Argent.
+
+### 🧩 Optional CDCL/SMT Solver & Bounded Planner (`load_tools("solver")`)
+Zero-overhead until needed:
+- **`solve_constraints`** — SAT/SMT constraint solving (`satisfy`), invariant proving with vacuous-premise guard (`prove`), binary-search optimization + weighted `soft` constraints (`optimize`), model enumeration (`enumerate`), `unsat_core` localization, plus raw `SMTLIB2` and `DIMACS`.
+- **`solve_plan`** — shortest action-plan synthesis (`reach`) and bounded safety verification (`verify_safety`) with automatic frame axioms and optional parallel actions.
+- Works out of the box on any machine via a built-in pure-Python CDCL engine, and automatically accelerates with native `sat_solver` / `physics_cdcl` when available (`ARGENT_SOLVER_PATH` or `solver_path` in config).
+
+### 📎 Context-Safe `@file` Mentions
+Mentioning `@path/to/file` attaches small text files (`<= 12 KB` / `<= 250` lines, `32 KB` total per message) directly. Larger files, binaries, or overflow attachments are summarized with size, line count, and a short head preview so the model reads needed ranges with `read_file` / `get_file_outline` / `grep_search` instead of flooding context.
+
 ### 📚 Documentation Knowledge Bases
 Point Argent at a folder of documentation (`/kb add <id> "Name" "Path"`, `/kb index <id>`) and it becomes a searchable knowledge base, stored separately from your project index. Unity documentation gets a dedicated cleaner that strips the HTML boilerplate and chunks per API symbol, so questions like *"how does Rigidbody.AddForce work?"* return exact, sourced snippets. With `/auto_retrieve` on, relevant snippets are pulled into context automatically each query — so even a weak local model consults the docs at the right moment instead of hallucinating method signatures.
 
@@ -601,6 +616,21 @@ dsolve(Derivative(y(x), x, 2) + y(x), y(x))  →  C1*sin(x) + C2*cos(x)
 **В промпте карта, а не каталог.** Системный промпт перечисляет, какие серверы подключены и насколько они велики; сигнатуры модель запрашивает сама через `list_mcp_tools(server, filter)`. Замерено на настоящем Unity MCP (140 инструментов): каталог целиком стоил 27 000 символов — ≈6 800 токенов в *каждом* запросе, из которых за ход читаются один-два. Карта стоит ≈200.
 
 «Сервер RUNNING» и «модель может к нему обратиться» — два независимых переключателя, и оба выглядят как ВКЛ, поэтому `/mcp` прямо сообщает, когда они разошлись.
+
+### 🔄 Двусторонняя интеграция с внешними агентами (`--mcp`, `--ask`, `consult_external_agent`)
+Argent умеет работать и как MCP-сервер для внешних оркестраторов, и сам вызывать внешние CLI-агенты:
+- **`argent --mcp`** — stdio JSON-RPC 2.0 MCP-сервер (`argent_ask`, `argent_sessions`, `argent_run_room`) с режимом `readonly` по умолчанию, явным `edit` + `allowed_paths`, защитой от рекурсии `ARGENT_CALL_DEPTH` и настройкой лимитов в Thinking Studio.
+- **`argent --ask "..."`** — одноразовый неинтерактивный CLI-режим для скриптов и внешних агентов.
+- **`consult_external_agent`** (подгружается через `load_tools("agents")`) — обращение к `claude`, `codex` или `gemini` CLI прямо из Argent.
+
+### 🧩 Опциональный CDCL/SMT-решатель и планировщик (`load_tools("solver")`)
+Не занимает контекст по умолчанию и подключается по требованию:
+- **`solve_constraints`** — решение SAT/SMT-ограничений (`satisfy`), доказательство инвариантов с защитой от противоречивых предпосылок (`prove`), оптимизация с весовыми `soft`-правилами (`optimize`), перебор моделей (`enumerate`), локализация `unsat_core`, а также `SMTLIB2` и `DIMACS`.
+- **`solve_plan`** — синтез кратчайшего плана действий (`reach`) и поиск нарушений безопасности (`verify_safety`) с автоматическими frame axioms и опциональным параллелизмом.
+- Работает из коробки на любом ПК за счёт встроенного pure-Python CDCL, и автоматически ускоряется через нативный `sat_solver` / `physics_cdcl` при наличии (`ARGENT_SOLVER_PATH` или `solver_path` в конфиге).
+
+### 📎 Безопасное прикрепление файлов через `@file`
+Упоминание `@путь/к/файлу` полностью прикрепляет только небольшие текстовые файлы (`<= 12 KB` и `<= 250` строк, общий лимит `32 KB` на сообщение). Крупные файлы, бинарники и файлы сверх бюджета передаются с размером, числом строк и коротким превью, чтобы агент дочитал нужные диапазоны через `read_file` / `get_file_outline` / `grep_search`.
 
 ### 📚 Базы знаний из документации
 Укажите Argent папку с документацией (`/kb add <id> "Имя" "Путь"`, `/kb index <id>`) — и она станет базой для семантического поиска, отдельной от индекса проекта. Документация Unity получает специальный чистильщик, который снимает HTML-«мусор» и режёт на чанки по символу API, поэтому вопросы вроде *«как работает Rigidbody.AddForce?»* возвращают точные сниппеты с источником. С включённым `/auto_retrieve` релевантные сниппеты подмешиваются в контекст автоматически на каждый запрос — и даже слабая локальная модель заглядывает в доки в нужный момент, а не выдумывает сигнатуры методов.
