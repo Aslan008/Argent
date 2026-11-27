@@ -76,7 +76,7 @@ _PIPELINE_CMDLETS = frozenset({
     "get-date", "get-filehash", "get-help", "write-output", "out-host",
 })
 # Read-only programs that still have a flag to write their result somewhere.
-_PROGRAM_WRITE_FLAGS = {"sort": {"-o", "--output"}, "tree": {"-o"}}
+_PROGRAM_WRITE_FLAGS = {"sort": frozenset({"-o", "--output"}), "tree": frozenset({"-o"})}
 _FIND_WRITES = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"})
 _WRITING_OUTPUT_ARGS = frozenset({"--output", "-o", "--output-file", "--ext-diff", "--textconv"})
 
@@ -140,7 +140,7 @@ def readonly_command(command: str) -> Tuple[bool, str]:
         elif program in _PIPELINE_CMDLETS:
             ok, why = ("{" not in part, f"'{program}' with a script block can run anything")
         elif program in _READONLY_PROGRAMS:
-            bad = _PROGRAM_WRITE_FLAGS.get(program, set()).intersection(a.split("=", 1)[0] for a in args)
+            bad = _PROGRAM_WRITE_FLAGS.get(program, frozenset()).intersection(a.split("=", 1)[0] for a in args)
             ok, why = (not bad, f"'{program} {sorted(bad)[0] if bad else ''}' writes a file")
         elif f"{program} {' '.join(args)}".strip() in _READONLY_PROGRAMS:
             ok, why = True, ""
@@ -220,9 +220,10 @@ def _mutates(tool_name: str) -> bool:
     return tool_name in MUTATING_TOOLS or tool_name == _CONDITIONAL_MUTATING
 
 
-def hides(tool_name: str) -> bool:
+def hides(tool_name: str, plan: Optional[PlanMode] = None) -> bool:
     """Whether the tool is left out of the toolset the model is shown right now."""
-    if PLAN.active:
+    target_plan = PLAN if plan is None else plan
+    if target_plan.active:
         return _mutates(tool_name)
     if tool_name in ("desktop_inspect", "desktop_act"):   # only while the person has desktop control on
         from src.automation import desktop_guard
@@ -233,12 +234,16 @@ def hides(tool_name: str) -> bool:
     if tool_name == "ultracode":                      # only offered to the model while the person has it on
         from src.agent.workflow import runtime
         return not runtime.enabled()
+    if tool_name in ("delegate_to_leeth", "leeth_map", "leeth_scan_page", "leeth_click_many", "leeth_fill_form"):
+        from argent.config import get_leeth_enabled
+        return not get_leeth_enabled()
     return tool_name in PLAN_ONLY_TOOLS
 
 
-def violation(tool_name: str, args: Optional[dict] = None) -> Optional[str]:
+def violation(tool_name: str, args: Optional[dict] = None, plan: Optional[PlanMode] = None) -> Optional[str]:
     """What to tell the model when plan mode refuses this call; None when it may run."""
-    if not PLAN.active:
+    target_plan = PLAN if plan is None else plan
+    if not target_plan.active:
         return None
     args = args or {}
     if _mutates(tool_name):
@@ -261,6 +266,10 @@ def violation(tool_name: str, args: Optional[dict] = None) -> Optional[str]:
         if role in ("coder", "docwriter", "browserworker") or str(args.get("isolation", "")).strip().lower() == "worktree":
             return ("Plan mode is ON: only read-only sub-agents (Researcher, Reviewer, Critic) may run now. "
                     "Put the implementation work in the plan.")
+    if tool_name == "consult_external_agent":
+        ext_mode = str(args.get("mode", "readonly")).strip().lower()
+        if ext_mode == "edit":
+            return "Plan mode is ON: consult_external_agent cannot use mode='edit' while planning. Use mode='readonly'."
     if tool_name in ("run_command",):
         command = str(args.get("command") or args.get("cmd") or "")
         ok, why = readonly_command(command)

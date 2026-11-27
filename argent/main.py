@@ -1,5 +1,7 @@
 import sys
 import os
+if "--mcp" in sys.argv or "--ask" in sys.argv:
+    sys.stdout = sys.stderr
 import time
 import atexit
 import warnings
@@ -37,7 +39,7 @@ from argent.hook_manager import hook_manager
 from argent.rag_engine import enable_rag_for_project, disable_rag
 from pathlib import Path
 from argent.session import (
-    save_session, load_session, list_sessions, delete_session, get_last_session,
+    load_session, list_sessions, delete_session, get_last_session,
     find_session, format_relative_time, format_short_path,
 )
 from argent.file_tracker import snapshot, get_diff, undo, get_pending_changes, undo_all
@@ -47,28 +49,6 @@ from src.agent.shell import run_text
 from src.startup import (
     carried_over_memory, offer_first_run_setup, offer_previous_context, restore_session,
 )
-
-
-def _usage_snapshot() -> dict:
-    """What this conversation has spent, for the session file (see save_session).
-
-    A save that carries no usage makes the next restore start at zero, which is
-    exactly when "what did the last task cost" gets asked.
-    """
-    try:
-        from argent.usage_tracker import usage as session_usage
-        return session_usage.snapshot()
-    except Exception:
-        return {}
-
-
-def _session_state(agent) -> dict:
-    """What is part of the conversation but not a message, for the session file."""
-    try:
-        rewind = agent.export_rewind_state()
-    except Exception:
-        rewind = None
-    return {"rewind": rewind} if rewind else {}
 
 
 def chat_allowed_tools() -> list:
@@ -183,6 +163,15 @@ def parse_vibe_command(cmd: str) -> tuple[str, str | None] | None:
 
 
 def main():
+    if "--mcp" in sys.argv:
+        from src.mcp_server import run_stdio_server
+        run_stdio_server()
+        return
+
+    if "--ask" in sys.argv:
+        from src.mcp_server import run_cli_ask
+        raise SystemExit(run_cli_ask(sys.argv[sys.argv.index("--ask") + 1 :]))
+
     if "--tui" in sys.argv:
         try:
             import argent_tui
@@ -235,11 +224,9 @@ def main():
         # Stop background agents or hooks if any
         if agent and agent.messages:
             try:
-                save_session(agent.messages, {
-                    "model": agent.model_name,
-                    "provider": get_provider(),
-                }, session_id=getattr(agent, "session_id", None),
-                    usage=_usage_snapshot(), state=_session_state(agent) or None)
+                from argent.session_persist import save_agent_session
+
+                save_agent_session(agent)
             except Exception:
                 pass
 
@@ -694,13 +681,9 @@ def main():
             turn_counter += 1
             if turn_counter == 1 or turn_counter % 5 == 0:
                 try:
-                    saved_id = save_session(getattr(agent, "messages", []), {
-                        "model": getattr(agent, "model_name", "unknown"),
-                        "provider": get_provider(),
-                    }, session_id=getattr(agent, "session_id", None),
-                        usage=_usage_snapshot(), state=_session_state(agent) or None)
-                    if saved_id:
-                        agent.session_id = saved_id
+                    from argent.session_persist import save_agent_session
+
+                    save_agent_session(agent)
                 except Exception as e:
                     from argent.logger import get_logger
                     get_logger("session").warning("auto-save failed: %s", e)

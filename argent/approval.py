@@ -623,10 +623,13 @@ def _filled_in(token: str, values: dict[str, str]) -> str:
     for name, value in values.items():
         # The replacement is a Windows path, and re.sub reads `\U` in a replacement
         # string as an escape; a callable hands the path over verbatim.
+        def _verbatim(_m: re.Match[str], v: str = value) -> str:
+            return v
+
         out = re.sub(r"\$\{" + re.escape(name) + r"\}",
-                     lambda _m, v=value: v, out, flags=re.IGNORECASE)
+                     _verbatim, out, flags=re.IGNORECASE)
         out = re.sub(r"\$" + re.escape(name) + r"\b",
-                     lambda _m, v=value: v, out, flags=re.IGNORECASE)
+                     _verbatim, out, flags=re.IGNORECASE)
         out = out.replace("%" + name + "%", value)
         out = out.replace("%" + name.upper() + "%", value)
     return out
@@ -752,11 +755,19 @@ def _vibe_ask(action: str, destructive: bool, why: str) -> bool:
     if isinstance(decision, dict):
         decision = str(decision.get("decision") or "deny")
     if decision in ("once", "always"):
-        console.print(f"[yellow]✓ Одобрено (/vibe, вы разрешили): {action}[/yellow]")
+        console.print(f"[dim]✓ одобрено (вручную): {_short_action(action)}[/dim]")
         log.info("Person approved an action vibe would have refused: %s", action)
         return True
-    console.print(f"[red]✗ Отклонено (/vibe): {action}{f' — {why}' if why else ''}[/red]")
+    console.print(f"[red]✗ отклонено (/vibe): {_short_action(action)}{f' — {why}' if why else ''}[/red]")
     return False
+
+
+def _short_action(action: str, limit: int = 84) -> str:
+    """Compact single-line summary of an approved action for console output."""
+    first = " ".join((action or "").strip().splitlines()[0].split()) if (action or "").strip() else ""
+    if len(first) <= limit:
+        return first
+    return first[: limit - 1].rstrip() + "…"
 
 
 def _vibe_delete(command: str, action: str) -> bool:
@@ -777,7 +788,7 @@ def _vibe_delete(command: str, action: str) -> bool:
         log.info("Auto-denied delete in AUTO policy: %s (%s)", action, why)
         return False
     if plan == "allow":
-        console.print(f"[yellow]✓ Авто-одобрено (автономный режим, уборка): {action}[/yellow]")
+        console.print(f"[dim]✓ авто-одобрено (уборка): {_short_action(action)}[/dim]")
         log.info("Approved housekeeping delete in AUTO policy: %s", action)
         return True
 
@@ -795,9 +806,8 @@ def _vibe_delete(command: str, action: str) -> bool:
     names = ", ".join(p.name for p in paths[:3])
     more = f" и ещё {len(paths) - 3}" if len(paths) > 3 else ""
     console.print(
-        f"[yellow]✓ Авто-одобрено (/vibe, удаление отменяемо): {action}"
-        f" — {names}{more} сохранены в .argent/trash/{snap.id}."
-        f" Вернуть: /trash restore {snap.id}[/yellow]")
+        f"[dim]✓ авто-одобрено (отменяемо, trash/{snap.id}): {_short_action(action)} "
+        f"— {names}{more}[/dim]")
     log.info("Approved delete with snapshot %s in AUTO policy: %s", snap.id, action)
     return True
 
@@ -1507,11 +1517,11 @@ def _request_approval_impl(action: str, *, destructive: bool = False,
 
     if not destructive and not _nobody_is_watching() and not vibe:
         if rule_allow is not None:
-            console.print(f"[yellow]✓ Авто-одобрено (правило {rule_allow.raw}): {action}[/yellow]")
+            console.print(f"[dim]✓ авто-одобрено ({rule_allow.raw}): {_short_action(action)}[/dim]")
             log.info("Approved via permission rule %s: %s", rule_allow.raw, action)
             return _record_status(True, APPROVED, f"правило {rule_allow.raw}")
         if rule_ask is None and grant_key and grant_key in _session_grants:
-            console.print(f"[yellow]✓ Авто-одобрено (сессионное разрешение '{grant_key}'): {action}[/yellow]")
+            console.print(f"[dim]✓ авто-одобрено (сессия '{grant_key}'): {_short_action(action)}[/dim]")
             log.info("Approved via session grant '%s': %s", grant_key, action)
             return _record_status(True, APPROVED, f"сессионное разрешение '{grant_key}'")
 
@@ -1546,17 +1556,16 @@ def _request_approval_impl(action: str, *, destructive: bool = False,
             ok = _vibe_delete(command or "", action)
             return _record_status(ok, APPROVED if ok else REJECTED, "автономный режим: удаление")
         if kind == KILLS:
-            console.print(f"[yellow]✓ Авто-одобрено (автономный режим, останавливает процесс): {action}[/yellow]")
+            console.print(f"[dim]✓ авто-одобрено (/vibe, стоп процесса): {_short_action(action)}[/dim]")
             log.info("Approved process stop in AUTO policy: %s", action)
             return _record_status(True, APPROVED, "автономный режим")
         if kind == UNVETTED:
             console.print(
-                f"[yellow]✓ Авто-одобрено (автономный режим): {action}"
-                f" — проверить нельзя{f': {why}' if why else ''}."
-                f" Чекпоинт хода позволит откатить /rewind.[/yellow]")
+                f"[dim]✓ авто-одобрено (/vibe): {_short_action(action)} "
+                f"(откат: /rewind)[/dim]")
             log.info("Approved unvetted action in AUTO policy: %s (%s)", action, why)
             return _record_status(True, APPROVED, "автономный режим")
-        console.print(f"[yellow]✓ Авто-одобрено (автономный режим): {action}[/yellow]")
+        console.print(f"[dim]✓ авто-одобрено (/vibe): {_short_action(action)}[/dim]")
         log.info("Approved via AUTO policy: %s", action)
         return _record_status(True, APPROVED, "автономный режим")
 
