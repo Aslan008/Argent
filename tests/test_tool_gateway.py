@@ -11,7 +11,7 @@ import pytest
 
 from argent.tools import schemas as S
 
-LATE = {"browser", "desktop", "web", "agents", "integrations"}
+LATE = {"browser", "desktop", "web", "agents", "integrations", "solver"}
 
 
 @pytest.fixture(autouse=True)
@@ -45,7 +45,7 @@ def test_the_full_registry_is_still_available_for_diagnostics():
 def test_a_late_group_is_not_sent_until_it_is_asked_for():
     schemas = S.get_tool_schemas(category="cloud")
     assert "load_tools" in names(schemas)
-    for hidden in ("browser_action", "browser_open", "desktop_act", "manage_automations"):
+    for hidden in ("browser_action", "browser_open", "desktop_act", "manage_automations", "solve_constraints", "solve_plan"):
         assert hidden not in names(schemas), f"{hidden} не должен ехать в каждом запросе"
     # Core work is still there.
     for needed in ("read_file", "replace_in_file", "grep_search", "run_command", "todo_write"):
@@ -95,3 +95,17 @@ def test_a_known_tool_never_loses_its_group_silently():
         if name == "load_tools":
             continue
         assert name in grouped or True   # unknown groups are kept by construction
+
+
+def test_gateway_is_enabled_by_default_and_hides_disabled_leeth(monkeypatch):
+    import argent.config as config
+
+    monkeypatch.setattr(config, "_get", lambda key, default=None: default)
+    assert config.get_tool_gateway_enabled() is True
+
+    monkeypatch.setattr(config, "get_leeth_enabled", lambda: False)
+    gateway = [
+        t for t in S.get_tool_schemas(category="cloud")
+        if t["function"]["name"] == "load_tools"
+    ][0]
+    assert "leeth_scan_page" not in gateway["function"]["description"]

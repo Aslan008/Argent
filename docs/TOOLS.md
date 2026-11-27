@@ -4,9 +4,9 @@
      Regenerate: .venv\Scripts\python.exe scripts/gen_tools_doc.py
      Source: argent/tools/schemas.py + argent/tools/TOOL_GROUPS. -->
 
-60 tools in 10 groups. The model is given one line per tool; the long form — `ops` for rooms, the checks `wait_heartbeat` accepts, the operators `search_web` understands — lives in `skills/argent-tools-reference/SKILL.md` and is read with `read_skill`.
+63 tools in 11 groups. The model is given one line per tool; the long form — `ops` for rooms, the checks `wait_heartbeat` accepts, the operators `search_web` understands — lives in `skills/argent-tools-reference/SKILL.md` and is read with `read_skill`.
 
-Total description budget: **17477 characters** (paid in every request; `tests/test_tool_contracts.py` keeps it from growing).
+Total description budget: **16108 characters** (paid in every request; `tests/test_tool_contracts.py` keeps it from growing).
 
 ## files (10)
 
@@ -15,7 +15,7 @@ Total description budget: **17477 characters** (paid in every request; `tests/te
 | `copy_file` | Copies a file from one path to another. | `source`, `destination` |
 | `create_directory` | Creates a new directory and all parent directories if needed. | `path` |
 | `delete_file` | Deletes a file from the file system. | `path` |
-| `get_file_outline` | Get the structural outline (classes and methods) of a Python (.py) or C# (.cs) file without reading the entire file… | `path` |
+| `get_file_outline` | Get the structural outline (classes, functions, methods, or headings/sections) of a source or config file (.py, .cs… | `path` |
 | `list_directory` | Lists all files and subdirectories within a given directory. | `path` |
 | `move_file` | Moves or renames a file from one path to another. | `source`, `destination` |
 | `read_file` | Reads file content. | `path` |
@@ -28,7 +28,7 @@ Total description budget: **17477 characters** (paid in every request; `tests/te
 | tool | what it does | required |
 |---|---|---|
 | `analyze_project` | Analyze the current project structure in one call: directory tree, detected languages/frameworks, entry points… | — |
-| `grep_search` | Universal search and semantic code navigation. | `pattern` |
+| `grep_search` | Search file contents or navigate symbols. | `pattern` |
 | `search_files` | Recursively find files BY NAME or glob (e.g., '*.cs') under a directory, no confirmation needed. | — |
 
 ## processes (9)
@@ -45,19 +45,20 @@ Total description budget: **17477 characters** (paid in every request; `tests/te
 | `start_background_command` | Starts a command in the background (e.g. | `command` |
 | `stop_background_command` | Terminates a background process. | `pid` |
 
-## agents (9)
+## agents (10)
 
 | tool | what it does | required |
 |---|---|---|
+| `consult_external_agent` | Consult Claude Code, Codex, or Gemini CLI (or agent='list'). | `agent` |
 | `delegate_to_leeth` | Delegates a routine subtask or chain of simple actions (reading files, directory listings, grep search, terminal… | `task` |
 | `leeth_click_many` | Click the elements that the LAST leeth_scan_page returned, one after another; each is re-found by label + link before… | `indices` |
 | `leeth_fill_form` | Fill the form on the CURRENT browser page from ONE instruction in a single pass with the local Leeth model: text… | `instruction` |
 | `leeth_map` | Answer ONE question about MANY texts at once with the local Leeth model (milliseconds per item, 0 API tokens): filter… | `items`, `criterion` |
 | `leeth_scan_page` | Read-only: classify the clickable elements (links / buttons) of the CURRENT browser page against a criterion in one… | `criterion` |
-| `rooms` | Run a reusable, bounded RECIPE (a 'room') instead of improvising: fix_bug, debug_loop, code_review… | `action` |
-| `run_subagent` | Spawn a specialized sub-agent for one self-contained part of the job (research, review, a separate module). | `role`, `task` |
+| `rooms` | Run a bounded recipe ('room': fix_bug, debug_loop, code_review, implement_feature, release_check, research… | `action` |
+| `run_subagent` | Spawn an isolated sub-agent (cannot ask user, run unapproved commands, or see this chat). | `role`, `task` |
 | `subagents` | Manage the sub-agents started with run_subagent: 'list' (all), 'models' (available provider:model targets and… | `action` |
-| `ultracode` | Run a BIG job as a planned, checked workflow: a plan of steps, workers in isolated copies of the tree, each step's… | `action` |
+| `ultracode` | Run a large multi-module job as a planned, checked workflow with isolated workers and critic review (NOT for… | `action` |
 
 ## planning (5)
 
@@ -100,7 +101,7 @@ Total description budget: **17477 characters** (paid in every request; `tests/te
 |---|---|---|
 | `capture_desktop_screen` | Screenshot of the whole screen (primary or all monitors). | — |
 | `capture_desktop_window` | Screenshot of ONE window by title substring or HWND. | `target` |
-| `desktop_act` | Act in another program's window: click, type, set a value, press keys, scroll, drag, bring a window forward. | `action`, `window` |
+| `desktop_act` | Act in a desktop window (click, type, set_value, hotkey, focus, scroll, drag) using element ids from the latest… | `action`, `window` |
 | `desktop_inspect` | See another program's window as text (Windows UI Automation): its buttons, fields and labels, each with an id like e3. | `action` |
 | `get_clipboard_image` | Retrieve an image or screenshot currently stored in the system clipboard (e.g. | — |
 | `list_desktop_windows` | List visible top-level windows (HWND, PID, title, geometry). | — |
@@ -110,13 +111,20 @@ Total description budget: **17477 characters** (paid in every request; `tests/te
 
 | tool | what it does | required |
 |---|---|---|
-| `calculate` | Evaluates a math expression and returns '<expr> = <result>' (or 'Error: ...'). | `expression` |
+| `calculate` | Evaluates exact rational, decimal, list `[a, b]`, or symbolic math (`integrate`, `solve`, `diff`, `limit`, complex). | `expression` |
 | `call_mcp_tool` | Call a tool on an external MCP server (Unity, GitHub, Slack…), listed in MCP SERVERS below. | `server_name`, `tool_name` |
 | `filter_new_items` | Filter a list of items (URLs, IDs, or titles) to return only those not previously reported by this automated or… | `items` |
 | `list_mcp_tools` | Look up what an MCP server can do. | — |
-| `load_tools` | Load a tool group whose schemas are not in context yet (browser, desktop, web, agents, integrations), then use it… | `group` |
+| `load_tools` | Load a tool group whose schemas are not in context yet (browser, desktop, web, agents, integrations, solver), then… | `group` |
 | `manage_automations` | Scheduled work while the person is away: monitoring, a digest, a recurring check, a reminder. | `action` |
-| `wait_heartbeat` | Pause while something finishes (a build, a server starting, a background job). | — |
+| `wait_heartbeat` | Wait for a local file, OS process, or subagent (NOT browser/web pages — use browser_action(action="wait_for")). | — |
+
+## solver (2)
+
+| tool | what it does | required |
+|---|---|---|
+| `solve_constraints` | CDCL/SMT solver: find models, prove invariants, optimize, enumerate, or diagnose UNSAT cores. | — |
+| `solve_plan` | CDCL/SMT bounded planner & safety verifier: find shortest valid action plan or safety violation. | `state_vars`, `init`, `actions` |
 
 ---
 

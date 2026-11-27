@@ -908,6 +908,16 @@
     "tests/test_loop_guard_repeat_args.py",
     "tests/test_pty.py"
   ],
+  "solve_constraints": [
+    "tests/test_solver_tools.py",
+    "tests/test_tool_contracts.py",
+    "tests/test_tool_gateway.py"
+  ],
+  "solve_plan": [
+    "tests/test_solver_tools.py",
+    "tests/test_tool_contracts.py",
+    "tests/test_tool_gateway.py"
+  ],
   "start_background_command": [
     "tests/test_background_pid.py",
     "tests/test_blind_spots_commands.py",

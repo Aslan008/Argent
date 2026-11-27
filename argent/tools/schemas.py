@@ -280,13 +280,10 @@ TOOL_SCHEMAS = [
         "function": {
             "name": "run_subagent",
             "description": (
-                "Spawn a specialized sub-agent for one self-contained part of the job (research, "
-                "review, a separate module). It cannot ask the person anything, cannot run commands "
-                "the person did not already allow, and does not see this conversation.\n"
-                "background=true returns at once — start up to four in ONE response and collect "
-                "reports later. isolation='worktree' gives it a private copy of the repo and its "
-                "work comes back as a patch you apply (subagents action='apply'); use it whenever "
-                "it writes code. model/provider/thinking pick a cheaper engine. "
+                "Spawn an isolated sub-agent (cannot ask user, run unapproved commands, or see this "
+                "chat). background=true returns immediately (launch up to 4 in one turn). Use "
+                "isolation='worktree' whenever writing code — changes return as a patch for "
+                "subagents(action='apply'). Pick cheaper model/provider/thinking for routine work. "
                 "Details: read_skill('argent-tools-reference')."
             ),
             "parameters": {
@@ -559,7 +556,13 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "grep_search",
-            "description": "Universal search and semantic code navigation. By default (target='all'), performs fast fulltext ripgrep across any file type (.py, .ts, .cs, .env, .json, .md, logs); the pattern is a regex and letter case is ignored. For an exact word set whole_word=true (pattern 'rea' then finds 'rea' but not 'read', 'reason' or 'area'); for text with regex characters such as '(', '.', '[' set literal=true; to match letter case exactly set case_sensitive=true. When target is 'definition', 'references', 'implementations', or 'call_hierarchy', uses LSP semantic intelligence without requiring manual coordinates. To find a file BY NAME use search_files.",
+            "description": (
+                "Search file contents or navigate symbols. Default target='all' runs "
+                "case-insensitive regex ripgrep across any file type; set whole_word=true for exact "
+                "words, literal=true for special chars like '(', '.', '[', case_sensitive=true for "
+                "exact case. Semantic target ('definition', 'references', 'implementations', "
+                "'call_hierarchy') uses LSP automatically. For filenames use search_files."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -819,7 +822,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "get_file_outline",
-            "description": "Get the structural outline (classes and methods) of a Python (.py) or C# (.cs) file without reading the entire file body. Ideal for exploring large projects.",
+            "description": "Get the structural outline (classes, functions, methods, or headings/sections) of a source or config file (.py, .cs, .c/.cpp/.h/.hpp, .js/.ts/.tsx, .rs, .go, .java/.kt, .md, .json/.toml/.yaml) without reading the entire file body. Ideal for exploring large projects.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -913,15 +916,11 @@ TOOL_SCHEMAS = [
         "function": {
             "name": "calculate",
             "description": (
-                "Evaluates a math expression and returns '<expr> = <result>' (or 'Error: ...'). "
-                "Rational arithmetic is exact: integers and decimals keep full precision "
-                "(10**30/3 stays a true fraction; 0.1+0.2 = 0.3), while irrational/transcendental "
-                "results (sqrt(2), sin, pi) come back as decimals. Symbolic math is also supported "
-                "(integrate(x**2, x), solve(x**2 - 4, x), diff, limit) including complex answers. "
-                "Rules: write multiplication explicitly with '*' (2*x, NOT 2x); '^' and '**' both mean "
-                "power; a list like [a, b, c] returns a list of results. Guards: exponent magnitude "
-                "<= 10000 and result <= 2000 digits, factorial n <= 20000; oversized results are shown "
-                "as '<a N-digit integer>' or an exact fraction, never dumped in full."
+                "Evaluates exact rational, decimal, list `[a, b]`, or symbolic math (`integrate`, "
+                "`solve`, `diff`, `limit`, complex). Returns `<expr> = <result>` (exact fractions "
+                "for rationals, decimals for roots/trig/pi). Rules: explicit `*` (`2*x`, not `2x`); "
+                "`^` and `**` both mean power. Guards: |exponent|<=10000, n!<=20000, results >2000 "
+                "digits are summarized."
             ),
             "parameters": {
                 "type": "object",
@@ -982,14 +981,11 @@ TOOL_SCHEMAS = [
         "function": {
             "name": "wait_heartbeat",
             "description": (
-                "Pause while something finishes (a build, a server starting, a background job). \n"
-                "NOT for web pages or browser work (upload, page loading): use "
-                "browser_action(action=\"wait_for\") — this tool only sees local files and OS processes.\n"
-                "Prefer the `until` condition to `delay_seconds`: a condition wakes you once, when it "
-                "happened, while each poll costs a turn. Checks: file_exists(path), file_missing(path), "
-                "file_contains(path, text), process_finished(pid), process_running(pid), "
-                "subagent_finished(id); combine with and / or / not. A timeout is NOT success — re-check. "
-                "If the reply says a watch was registered, do not poll: end the turn and you will be woken."
+                "Wait for a local file, OS process, or subagent (NOT browser/web pages — use "
+                "browser_action(action=\"wait_for\")). Prefer `until` over `delay_seconds`: "
+                "`file_exists(p)`, `file_missing(p)`, `file_contains(p, t)`, `process_finished(pid)`, "
+                "`process_running(pid)`, `subagent_finished(id)` with `and`/`or`/`not`. Timeout is "
+                "NOT success — re-check. If a watch is registered, end turn and wait to be woken."
             ),
             "parameters": {
                 "type": "object",
@@ -1313,13 +1309,10 @@ TOOL_SCHEMAS = [
         "function": {
             "name": "ultracode",
             "description": (
-                "Run a BIG job as a planned, checked workflow: a plan of steps, workers in isolated "
-                "copies of the tree, each step's own checks, an independent critic per patch, an advisor "
-                "on the plan and the result. Use it when work touches several modules and has checks; "
-                "NOT for questions, explanations or small edits. Requires the person to switch it on "
-                "(/ultracode on). Blocks until the end and returns a report: what was done, what failed, "
-                "what is left. Put the whole job, every requirement and the checks into `goal`. "
-                "action='resume' continues a stopped one."
+                "Run a large multi-module job as a planned, checked workflow with isolated workers "
+                "and critic review (NOT for questions or small edits; requires /ultracode on). "
+                "Blocks until done and returns a report. Put the complete task, requirements, and "
+                "verification checks into `goal`; use action='resume' to continue a stopped run."
             ),
             "parameters": {
                 "type": "object",
@@ -1342,13 +1335,10 @@ TOOL_SCHEMAS = [
         "function": {
             "name": "rooms",
             "description": (
-                "Run a reusable, bounded RECIPE (a 'room') instead of improvising: fix_bug, debug_loop, "
-                "code_review, implement_feature, release_check, research, explain_repo, analyze. Hard "
-                "step/token/time limits, verdicts come from processes (a command's exit code), risky "
-                "steps ask the person. action='list' shows rooms with parameters; 'show' draws one; 'run' "
-                "executes autonomously and blocks until the report; 'build'/'edit' rewrite; "
-                "'patch'/'create' take point ops in `ops`. Ops and ops fields: "
-                "read_skill('argent-tools-reference')."
+                "Run a bounded recipe ('room': fix_bug, debug_loop, code_review, implement_feature, "
+                "release_check, research, explain_repo, analyze) with hard limits and approval "
+                "gates. Actions: list, show, run (blocking), build/edit, patch/create (via `ops`). "
+                "Ops schema: read_skill('argent-tools-reference')."
             ),
             "parameters": {
                 "type": "object",
@@ -1394,13 +1384,11 @@ TOOL_SCHEMAS = [
         "function": {
             "name": "desktop_act",
             "description": (
-                "Act in another program's window: click, type, set a value, press keys, scroll, drag, "
-                "bring a window forward. Use element ids from the LATEST desktop_inspect; the answer "
-                "shows the window after the action, so check it. The window comes to the front "
-                "automatically; capture=true adds a screenshot to the answer. Every action goes through "
-                "the approval gate: manual mode confirms each, /vibe runs ordinary controls but refuses "
-                "ones named Delete, Pay, Send or Удалить. Never for passwords, payments or security "
-                "dialogs. Needs desktop control on."
+                "Act in a desktop window (click, type, set_value, hotkey, focus, scroll, drag) using "
+                "element ids from the latest desktop_inspect. Focuses window automatically; "
+                "capture=true attaches post-action screenshot. Requires desktop control ON and "
+                "approval (/vibe blocks Delete/Pay/Send/Удалить). Never use for passwords, payments, "
+                "or security dialogs."
             ),
             "parameters": {
                 "type": "object",
@@ -1645,7 +1633,7 @@ def get_tool_schemas(include_hidden: bool = False, category: str = None) -> list
 CORE_GROUPS: tuple = ("files", "search", "processes", "planning", "memory")
 
 #: Groups only opened on demand: a chat turn needs none of them.
-LATE_GROUPS: tuple = ("browser", "desktop", "web", "agents", "integrations")
+LATE_GROUPS: tuple = ("browser", "desktop", "web", "agents", "integrations", "solver")
 
 _OPEN_GROUPS: set = set()
 
@@ -1655,19 +1643,13 @@ def opened_groups() -> set:
 
 
 def gateway_enabled() -> bool:
-    """Is the tool gateway on? Off by default (`tool_gateway` in config turns it on).
-
-    It is off because a few callers need the whole surface regardless of context
-    size: MoE models, ultracode's own tool and the mode-aware prompt. Until those
-    are expressed as "this group is required here", the gateway stays an opt-in
-    that has been measured (12.8k -> 5.1k tokens per request) and can be switched on.
-    """
+    """Is the tool gateway on? Enabled by default (`tool_gateway: false` in config disables it)."""
     try:
         from argent.config import get_tool_gateway_enabled
 
         return bool(get_tool_gateway_enabled())
     except Exception:
-        return False
+        return True
 
 
 def reset_opened_groups() -> None:
@@ -1701,7 +1683,7 @@ TOOL_SCHEMAS.append({
         "name": "load_tools",
         "description": (
             "Load a tool group whose schemas are not in context yet "
-            "(browser, desktop, web, agents, integrations), then use it next step."
+            "(browser, desktop, web, agents, integrations, solver), then use it next step."
         ),
         "parameters": {
             "type": "object",
@@ -1717,6 +1699,164 @@ TOOL_SCHEMAS.append({
     },
 })
 
+TOOL_SCHEMAS.append({
+    "type": "function",
+    "function": {
+        "name": "consult_external_agent",
+        "description": (
+            "Consult Claude Code, Codex, or Gemini CLI (or agent='list'). Default: readonly."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "agent": {
+                    "type": "string",
+                    "enum": ["claude", "codex", "gemini", "list"],
+                    "description": "External agent to consult, or 'list' to check installed CLIs.",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "Question or task for the external agent (not required when agent='list').",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["readonly", "edit"],
+                    "default": "readonly",
+                    "description": "Access mode for the external agent (default: readonly).",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Working directory for the external agent.",
+                },
+                "timeout_sec": {
+                    "type": "integer",
+                    "default": 120,
+                    "description": "Timeout in seconds (10..600).",
+                },
+            },
+            "required": ["agent"],
+        },
+    },
+})
+
+TOOL_SCHEMAS.append({
+    "type": "function",
+    "function": {
+        "name": "solve_constraints",
+        "description": (
+            "CDCL/SMT solver: find models, prove invariants, optimize, enumerate, or diagnose UNSAT cores."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "variables": {
+                    "type": "array",
+                    "description": "Variable specs: {name, type: bool|int|bv|enum, min?, max?, width?, values?}.",
+                },
+                "hard": {
+                    "type": "array",
+                    "description": "Hard constraint strings or {name, expr} objects (implies, iff, xor, ite, distinct, at_most_k, exactly_k).",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["satisfy", "prove", "optimize", "enumerate"],
+                    "default": "satisfy",
+                    "description": "Solve mode: satisfy, prove target, optimize objective/soft, or enumerate models.",
+                },
+                "target": {
+                    "type": "string",
+                    "description": "Invariant expression to prove/falsify when mode='prove'.",
+                },
+                "soft": {
+                    "type": "array",
+                    "description": "Soft constraints [{expr, weight, name?}] penalized when violated in mode='optimize'.",
+                },
+                "objective": {
+                    "type": "object",
+                    "description": "Optimization target {expr, direction: 'min'|'max'} for mode='optimize'.",
+                },
+                "max_solutions": {
+                    "type": "integer",
+                    "default": 5,
+                    "description": "Max models to return when mode='enumerate' (1..50).",
+                },
+                "raw_input": {
+                    "type": "string",
+                    "description": "Raw SMT-LIB2 or DIMACS CNF text when format != 'dsl'.",
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["dsl", "smtlib2", "dimacs"],
+                    "default": "dsl",
+                    "description": "Input format: structured 'dsl' (default), 'smtlib2', or 'dimacs'.",
+                },
+                "timeout_sec": {
+                    "type": "number",
+                    "default": 15.0,
+                    "description": "Wall-clock timeout in seconds.",
+                },
+            },
+        },
+    },
+})
+
+TOOL_SCHEMAS.append({
+    "type": "function",
+    "function": {
+        "name": "solve_plan",
+        "description": (
+            "CDCL/SMT bounded planner & safety verifier: find shortest valid action plan or safety violation."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "state_vars": {
+                    "type": "array",
+                    "description": "State variable specs: [{name, type: bool|int|enum, min?, max?, values?}].",
+                },
+                "init": {
+                    "type": "object",
+                    "description": "Initial state dict {var: value} or list of step-0 constraint strings.",
+                },
+                "actions": {
+                    "type": "array",
+                    "description": "Actions [{name, pre?: str|list, eff: {var: expr}}]; unchanged vars keep values automatically.",
+                },
+                "goal": {
+                    "type": "string",
+                    "description": "Goal condition (mode='reach') or bad-state trigger (mode='verify_safety').",
+                },
+                "invariants": {
+                    "type": "array",
+                    "description": "Global safety invariants checked across steps.",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["reach", "verify_safety"],
+                    "default": "reach",
+                    "description": "Mode: 'reach' (shortest plan to goal) or 'verify_safety' (bounded counterexample search).",
+                },
+                "max_steps": {
+                    "type": "integer",
+                    "default": 12,
+                    "description": "Maximum planning/BMC horizon (0..30).",
+                },
+                "allow_parallel": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Allow multiple non-conflicting actions per step.",
+                },
+                "timeout_sec": {
+                    "type": "number",
+                    "default": 15.0,
+                    "description": "Total wall-clock timeout in seconds.",
+                },
+            },
+            "required": ["state_vars", "init", "actions"],
+        },
+    },
+})
+
 
 def _group_of(tool_name: str) -> str:
     from argent.tools import group_of          # tools/__init__ imports this module
@@ -1726,12 +1866,18 @@ def _group_of(tool_name: str) -> str:
 
 def _gateway_schema(closed: list) -> dict:
     from argent.tools import TOOL_GROUPS
+    from src.agent.plan_mode import hides
 
     disabled = _effective_disabled_tools()
-    listing = "; ".join(
-        f"{g}: {', '.join(sorted(t for t in TOOL_GROUPS.get(g, ()) if t not in disabled))}"
-        for g in closed
-    )
+    listing_parts = []
+    for g in closed:
+        visible = sorted(
+            t for t in TOOL_GROUPS.get(g, ())
+            if t not in disabled and not hides(t)
+        )
+        if visible:
+            listing_parts.append(f"{g}: {', '.join(visible)}")
+    listing = "; ".join(listing_parts)
     return {
         "type": "function",
         "function": {
@@ -1764,9 +1910,15 @@ def _apply_gateway(schemas: list) -> list:
     """
     keep: list = []
     closed: list = []
+    orch_open = False
+    try:
+        from argent.config import get_orchestrator_enabled
+        orch_open = get_orchestrator_enabled()
+    except Exception:
+        pass
     for schema in schemas:
         group = _group_of(schema["function"]["name"])
-        if group == "" or group in CORE_GROUPS or group in _OPEN_GROUPS:
+        if group == "" or group in CORE_GROUPS or group in _OPEN_GROUPS or (orch_open and group == "agents"):
             keep.append(schema)
         elif group in LATE_GROUPS:
             if group not in closed:

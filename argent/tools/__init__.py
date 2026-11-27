@@ -53,7 +53,7 @@ TOOL_GROUPS: dict[str, frozenset] = {
         "git_checkpoint", "git_rollback",
     }),
     "agents": frozenset({
-        "run_subagent", "subagents", "ultracode", "rooms", "delegate_to_leeth",
+        "run_subagent", "subagents", "consult_external_agent", "ultracode", "rooms", "delegate_to_leeth",
         "leeth_map", "leeth_scan_page", "leeth_click_many", "leeth_fill_form",
     }),
     "planning": frozenset({
@@ -72,9 +72,12 @@ TOOL_GROUPS: dict[str, frozenset] = {
     "integrations": frozenset({
         "list_mcp_tools", "call_mcp_tool", "manage_automations", "filter_new_items",
         "wait_heartbeat", "calculate",
-        # Opens the late groups (browser, desktop, web, agents) on demand: the
-        # gateway itself lives with the integrations it unlocks.
+        # Opens the late groups (browser, desktop, web, agents, integrations, solver) on demand:
+        # the gateway itself lives with the integrations it unlocks.
         "load_tools",
+    }),
+    "solver": frozenset({
+        "solve_constraints", "solve_plan",
     }),
 }
 
