@@ -457,19 +457,43 @@ def _list_workspace_files(base_dir: Path = None, max_files: int = 300) -> list[t
     return results
 
 
-def expand_file_mentions(text: str, base_dir: Path = None) -> tuple[str, list[str]]:
-    """Find @file mentions in prompt text, read existing files, and attach context.
-    Returns (enhanced_text, list_of_attached_files)."""
-    base = base_dir or Path.cwd()
-    # Match @path (handles paths with letters, numbers, dots, dashes, underscores, slashes)
+_MENTION_MAX_INLINE_BYTES = 12 * 1024
+_MENTION_MAX_INLINE_LINES = 250
+_MENTION_TOTAL_BUDGET_BYTES = 32 * 1024
+_MENTION_PREVIEW_LINES = 30
+_MENTION_PREVIEW_CHARS = 2400
+_MENTION_MAX_STAT_READ_BYTES = 1024 * 1024  # 1 MB cap for line counting
+
+
+def _is_binary_sample(sample: bytes) -> bool:
+    return b"\x00" in sample
+
+
+def expand_file_mentions(
+    text: str,
+    base_dir: Path = None,
+    *,
+    max_inline_bytes: int = _MENTION_MAX_INLINE_BYTES,
+    max_inline_lines: int = _MENTION_MAX_INLINE_LINES,
+    total_budget_bytes: int = _MENTION_TOTAL_BUDGET_BYTES,
+) -> tuple[str, list[str]]:
+    """Find @file mentions in prompt text and attach bounded file context.
+
+    Small text files (within per-file and per-message budgets) are attached in full.
+    Large files, binary files, or files exceeding the message budget are attached as
+    compact metadata + head preview so the model can inspect needed ranges via tools
+    (`read_file`, `get_file_outline`, `grep_search`) without blowing up the context.
+    """
+    base = (base_dir or Path.cwd()).resolve()
     pattern = re.compile(r'(?:^|\s)@([a-zA-Z0-9_\-./\\]+\.[a-zA-Z0-9_\-]+)')
     matches = pattern.findall(text)
     if not matches:
         return text, []
 
-    attached = []
-    context_blocks = []
-    seen = set()
+    attached: list[str] = []
+    context_blocks: list[str] = []
+    seen: set[str] = set()
+    used_bytes = 0
 
     for rel_path in matches:
         clean_path = rel_path.replace("\\", "/").lstrip("./")
@@ -477,22 +501,71 @@ def expand_file_mentions(text: str, base_dir: Path = None) -> tuple[str, list[st
             continue
         seen.add(clean_path)
 
-        file_p = base / clean_path
-        if not file_p.is_file():
-            continue
-
         try:
+            file_p = (base / clean_path).resolve()
+            if not file_p.is_relative_to(base) or not file_p.is_file():
+                continue
+
             sz = file_p.stat().st_size
-            if sz > 250 * 1024:  # >250 KB
-                context_blocks.append(f"\n[Файл @{clean_path} (размер: {sz // 1024} KB, слишком большой для полной вставки)]")
+            with file_p.open("rb") as fh:
+                sample = fh.read(4096)
+            if _is_binary_sample(sample):
+                context_blocks.append(
+                    f"\n[Файл @{clean_path}: бинарный файл ({sz / 1024:.1f} KB) — текстовое содержимое не прикреплено]"
+                )
                 attached.append(clean_path)
                 continue
 
-            content = file_p.read_text(encoding="utf-8", errors="replace")
             ext = file_p.suffix.lstrip(".") or "text"
-            context_blocks.append(
-                f"\n--- Файл @{clean_path} ---\n```{ext}\n{content}\n```\n--- Конец @{clean_path} ---"
+            remaining_budget = max(0, total_budget_bytes - used_bytes)
+            over_size = sz > max_inline_bytes or sz > remaining_budget
+
+            if not over_size:
+                content = file_p.read_text(encoding="utf-8", errors="replace")
+                line_count = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
+                if line_count <= max_inline_lines:
+                    context_blocks.append(
+                        f"\n--- Файл @{clean_path} ---\n```{ext}\n{content}\n```\n--- Конец @{clean_path} ---"
+                    )
+                    used_bytes += len(content.encode("utf-8", errors="replace"))
+                    attached.append(clean_path)
+                    continue
+            else:
+                line_count = None
+                if sz <= _MENTION_MAX_STAT_READ_BYTES:
+                    with file_p.open("rb") as fh:
+                        line_count = sum(chunk.count(b"\n") for chunk in iter(lambda: fh.read(65536), b"")) + (1 if sz > 0 else 0)
+
+            # Large file or budget exhausted: attach compact header + head preview only.
+            preview_lines: list[str] = []
+            preview_chars = 0
+            with file_p.open("r", encoding="utf-8", errors="replace") as fh:
+                for idx, line in enumerate(fh, 1):
+                    if idx > _MENTION_PREVIEW_LINES or preview_chars >= _MENTION_PREVIEW_CHARS:
+                        break
+                    trimmed = line.rstrip("\r\n")
+                    preview_lines.append(trimmed)
+                    preview_chars += len(trimmed) + 1
+
+            preview_text = "\n".join(preview_lines)
+            if len(preview_text) > _MENTION_PREVIEW_CHARS:
+                preview_text = preview_text[:_MENTION_PREVIEW_CHARS] + "\n... [обрезано]"
+
+            size_label = f"{sz / 1024:.1f} KB" if sz >= 1024 else f"{sz} B"
+            lines_label = f", ~{line_count} строк" if line_count is not None else ""
+            reason = (
+                "исчерпан суммарный лимит вложений на сообщение"
+                if sz <= max_inline_bytes and sz > remaining_budget
+                else "файл большой — вставлено только превью"
             )
+            block = (
+                f"\n--- Файл @{clean_path} ({size_label}{lines_label}; {reason}) ---\n"
+                f"```{ext}\n{preview_text}\n```\n"
+                f"[Для чтения нужных фрагментов используй read_file(path='{clean_path}', start_line=..., end_line=...), "
+                f"get_file_outline или grep_search]"
+            )
+            context_blocks.append(block)
+            used_bytes += len(preview_text.encode("utf-8", errors="replace"))
             attached.append(clean_path)
         except Exception:
             pass
