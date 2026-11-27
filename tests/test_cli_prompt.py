@@ -168,15 +168,16 @@ class TestAtFileCompleter:
 
 
 class TestExpandFileMentions:
-    def test_expands_existing_file(self, tmp_path):
+    def test_expands_existing_file_as_path_only(self, tmp_path):
         f = tmp_path / "app.py"
         f.write_text("print('app')", encoding="utf-8")
-        
+
         from src.cli.cli_prompt import expand_file_mentions
         enhanced, attached = expand_file_mentions("исправь ошибку в @app.py", base_dir=tmp_path)
         assert attached == ["app.py"]
-        assert "print('app')" in enhanced
-        assert "=== Прикреплённый контекст файлов ===" in enhanced
+        assert str(f.resolve()) in enhanced
+        assert "print('app')" not in enhanced
+        assert "=== Отмеченные файлы ===" in enhanced
 
     def test_ignores_nonexistent_file(self, tmp_path):
         from src.cli.cli_prompt import expand_file_mentions
@@ -190,40 +191,11 @@ class TestExpandFileMentions:
         assert attached == []
         assert enhanced == "напиши на user@test.com"
 
-    def test_large_file_attaches_preview_and_tool_hint_instead_of_full_dump(self, tmp_path):
+    def test_large_and_binary_files_only_attach_paths(self, tmp_path):
         from src.cli.cli_prompt import expand_file_mentions
 
         big = tmp_path / "big.py"
-        lines = [f"line_{i} = {i}" for i in range(1, 401)]
-        big.write_text("\n".join(lines), encoding="utf-8")
-
-        enhanced, attached = expand_file_mentions("разбери @big.py", base_dir=tmp_path)
-        assert attached == ["big.py"]
-        assert "line_1 = 1" in enhanced
-        assert "line_400 = 400" not in enhanced
-        assert "read_file" in enhanced
-        assert len(enhanced) < big.stat().st_size
-
-    def test_total_budget_caps_multiple_attached_files(self, tmp_path):
-        from src.cli.cli_prompt import expand_file_mentions
-
-        for idx in range(4):
-            f = tmp_path / f"f{idx}.txt"
-            f.write_text(("x" * 90 + "\n") * 100, encoding="utf-8")  # ~9 KB each
-
-        enhanced, attached = expand_file_mentions(
-            "сравни @f0.txt @f1.txt @f2.txt @f3.txt",
-            base_dir=tmp_path,
-            max_inline_bytes=12 * 1024,
-            total_budget_bytes=20 * 1024,
-        )
-        assert attached == ["f0.txt", "f1.txt", "f2.txt", "f3.txt"]
-        assert "исчерпан суммарный лимит" in enhanced
-        assert len(enhanced) < 30 * 1024
-
-    def test_binary_file_and_path_traversal_are_safe(self, tmp_path):
-        from src.cli.cli_prompt import expand_file_mentions
-
+        big.write_text("secret_line_1\n" * 500, encoding="utf-8")
         bin_f = tmp_path / "img.bin"
         bin_f.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
 
@@ -231,11 +203,13 @@ class TestExpandFileMentions:
         outside.write_text("SECRET", encoding="utf-8")
         try:
             enhanced, attached = expand_file_mentions(
-                "проверь @img.bin и @../secret_outside.txt",
+                "проверь @big.py @img.bin и @../secret_outside.txt",
                 base_dir=tmp_path,
             )
-            assert attached == ["img.bin"]
-            assert "бинарный файл" in enhanced
+            assert attached == ["big.py", "img.bin"]
+            assert str(big.resolve()) in enhanced
+            assert str(bin_f.resolve()) in enhanced
+            assert "secret_line_1" not in enhanced
             assert "SECRET" not in enhanced
         finally:
             outside.unlink(missing_ok=True)
