@@ -5,11 +5,10 @@ import questionary
 from rich.markup import escape
 from rich.table import Table
 
-from argent.config import get_provider
 from argent.file_tracker import clear_session_snapshots
 from argent.memory_manager import memory
 from argent.session import (
-    save_session, load_session, list_sessions, delete_session, get_last_session,
+    load_session, list_sessions, delete_session, get_last_session,
     find_session, format_relative_time, format_short_path,
 )
 from argent.ui import console, print_system, print_error
@@ -26,6 +25,11 @@ def restore_session(agent, meta: dict) -> bool:
 
     agent.messages = data["messages"]
     agent.session_id = data.get("id") or meta["id"]
+    branch = data.get("branch")
+    try:
+        agent.branch_info = branch if isinstance(branch, dict) else None
+    except Exception:
+        pass
     from src.agent.compaction_log import reset_compaction_history
     reset_compaction_history()
 
@@ -115,18 +119,10 @@ def handle_save(ctx: CommandContext) -> CommandResult:
     export_chat_history(agent, filename=name, auto=False)
 
     try:
-        try:
-            from argent.usage_tracker import usage as session_usage
+        from argent.session_persist import save_agent_session
 
-            usage_snapshot = session_usage.snapshot()
-        except Exception:
-            usage_snapshot = {}
-        saved = save_session(agent.messages, {
-            "model": agent.model_name,
-            "provider": get_provider(),
-        }, session_id=agent.session_id, label=name, usage=usage_snapshot)
+        saved = save_agent_session(agent, label=name)
         if saved:
-            agent.session_id = saved
             print_system(f"Сессия сохранена: {saved}" + (f" (метка: {name})" if name else ""))
         else:
             print_system("[dim]Сессия не сохранена — в истории нет ни одного вашего сообщения.[/dim]")

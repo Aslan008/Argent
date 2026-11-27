@@ -117,3 +117,18 @@ def test_the_frac_control_character_does_not_eat_the_formula():
     out = render_math(r"$\sigma = \sqrt{\frac{1}{N}\sum (x_i - \mu)^2}$")
     assert "rac" not in out
     assert "σ" in out and "√" in out and "∑" in out and "μ" in out
+
+
+def test_cases_and_aligned_environments():
+    cases = render_math("$$\nf(x) = \\begin{cases} x^2 & x \\ge 0 \\\\ -x & x < 0 \\end{cases}\n$$")
+    assert "⎧" in cases and "⎩" in cases
+    assert "x²" in cases and "≥" in cases
+    aligned = render_math("$$\n\\begin{aligned} a &= 1 + 2 \\\\ b &= 3 \\end{aligned}\n$$")
+    assert "\\begin" not in aligned and "\\end" not in aligned
+    assert "a" in aligned and "b" in aligned
+
+
+def test_mathbb_accents_and_binom():
+    assert to_unicode(r"x \in \mathbb{R}") == "x ∈ ℝ"
+    assert to_unicode(r"\binom{n}{k}") == "C(n, k)"
+    assert to_unicode(r"\vec{x} + \hat{y}") == "x\u20d7 + y\u0302"

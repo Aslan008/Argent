@@ -45,6 +45,9 @@ _SYMBOLS = {
     "ldots": "…", "cdots": "⋯", "vdots": "⋮", "ddots": "⋱", "dots": "…",
     "aleph": "ℵ", "hbar": "ℏ", "ell": "ℓ", "Re": "ℜ", "Im": "ℑ",
     "degree": "°", "dagger": "†", "ddagger": "‡", "checkmark": "✓",
+    "therefore": "∴", "because": "∵", "cong": "≅", "models": "⊨", "vdash": "⊢",
+    "mid": "∣", "nmid": "∤", "langle": "⟨", "rangle": "⟩",
+    "lceil": "⌈", "rceil": "⌉", "lfloor": "⌊", "rfloor": "⌋",
     # функции остаются словами, но без обратной косой
     "sin": "sin", "cos": "cos", "tan": "tan", "cot": "cot", "sec": "sec",
     "csc": "csc", "arcsin": "arcsin", "arccos": "arccos", "arctan": "arctan",
@@ -132,6 +135,22 @@ def _optional(expr: str, i: int) -> Tuple[str, int]:
     return "", i
 
 
+_MATHBB = {
+    "R": "ℝ", "N": "ℕ", "Z": "ℤ", "Q": "ℚ", "C": "ℂ", "P": "ℙ", "E": "𝔼", "F": "𝔽", "H": "ℍ",
+}
+_ACCENTS = {
+    "vec": ("\u20d7", "vec"),
+    "bar": ("\u0304", "bar"),
+    "overline": ("\u0304", "overline"),
+    "hat": ("\u0302", "hat"),
+    "widehat": ("\u0302", "hat"),
+    "tilde": ("\u0303", "tilde"),
+    "widetilde": ("\u0303", "tilde"),
+    "dot": ("\u0307", "dot"),
+    "ddot": ("\u0308", "ddot"),
+}
+
+
 def _command(name: str, expr: str, i: int) -> Tuple[str, int]:
     """One `\\command` at `i` (already consumed) → (text, next index)."""
     if name in ("frac", "dfrac", "tfrac"):
@@ -139,6 +158,10 @@ def _command(name: str, expr: str, i: int) -> Tuple[str, int]:
         den, i = _group(expr, i)
         # The parts are formulas too: `\frac{\sqrt{x}}{2}` must not keep a raw `\sqrt`.
         return f"{_wrap(to_unicode(num))}/{_wrap(to_unicode(den))}", i
+    if name in ("binom", "dbinom", "tbinom"):
+        num, i = _group(expr, i)
+        den, i = _group(expr, i)
+        return f"C({to_unicode(num)}, {to_unicode(den)})", i
     if name == "sqrt":
         index, i = _optional(expr, i)
         body, i = _group(expr, i)
@@ -146,6 +169,19 @@ def _command(name: str, expr: str, i: int) -> Tuple[str, int]:
         if index:
             return f"{_script(to_unicode(index), _SUP, '^')}√({body})", i
         return f"√({body})", i
+    if name == "mathbb":
+        body, i = _group(expr, i)
+        return "".join(_MATHBB.get(ch, ch) for ch in body), i
+    if name in _ACCENTS:
+        comb, fallback = _ACCENTS[name]
+        body, i = _group(expr, i)
+        inner = to_unicode(body)
+        if len(inner) == 1:
+            return inner + comb, i
+        return f"{fallback}({inner})", i
+    if name in ("mathbf", "mathcal", "mathfrak", "mathsf", "texttt", "boldsymbol", "bm"):
+        body, i = _group(expr, i)
+        return to_unicode(body), i
     if name in ("text", "mathrm", "mathit", "textbf", "operatorname", "mbox"):
         body, i = _group(expr, i)
         return body, i
@@ -228,12 +264,19 @@ _BIG_OP_GLYPH = {
     "int": "∫", "iint": "∬", "iiint": "∭", "oint": "∮",
     "sum": "∑", "prod": "∏", "lim": "lim",
 }
-_MATRIX_START = re.compile(r"\\begin\{([pbv]matrix)\}")
+_MATRIX_START = re.compile(r"\\begin\{([pbv]matrix|cases|aligned\*?|align\*?|gather\*?)\}")
 # top, middle, bottom for the left and for the right edge of a matrix
 _MATRIX_DELIM = {
     "pmatrix": ("⎛", "⎜", "⎝", "⎞", "⎟", "⎠"),
     "bmatrix": ("⎡", "⎢", "⎣", "⎤", "⎥", "⎦"),
     "vmatrix": ("│", "│", "│", "│", "│", "│"),
+    "cases": ("⎧", "⎨", "⎩", "", "", ""),
+    "aligned": ("", "", "", "", "", ""),
+    "aligned*": ("", "", "", "", "", ""),
+    "align": ("", "", "", "", "", ""),
+    "align*": ("", "", "", "", "", ""),
+    "gather": ("", "", "", "", "", ""),
+    "gather*": ("", "", "", "", "", ""),
 }
 
 
@@ -271,7 +314,7 @@ def _matrix_atom(expr: str, m) -> Tuple[tuple, int]:
             cell.ljust(widths[i]) for i, cell in enumerate(row)
         )
         if len(grid) == 1:
-            left, right = top_l, top_r
+            left, right = ("{", "") if kind == "cases" else (top_l, top_r)
         elif row_i == 0:
             left, right = top_l, top_r
         elif row_i == len(grid) - 1:

@@ -863,8 +863,12 @@ fn tool_generating_rows(app: &App, name: &str, bytes: usize, text: &str, width: 
 
 /// Rows for whatever the agent is doing right now, below the last message.
 pub fn live_rows(app: &App, width: u16, height: usize) -> Vec<Line<'static>> {
+    live_row_items(app, width, height).into_iter().map(|(l, _)| l).collect()
+}
+
+pub fn live_row_items(app: &App, width: u16, height: usize) -> Vec<(Line<'static>, Option<ClickAction>)> {
     let w = width as usize;
-    let mut rows: Vec<Line<'static>> = Vec::new();
+    let mut rows: Vec<(Line<'static>, Option<ClickAction>)> = Vec::new();
     // A slash command prints as it goes; the REPL shows no spinner for it.
     if app.is_command_in_flight {
         return rows;
@@ -880,7 +884,7 @@ pub fn live_rows(app: &App, width: u16, height: usize) -> Vec<Line<'static>> {
         return rows;
     }
     if app.ui.is_premium() {
-        return crate::cards::live_rows(app, width, height);
+        return crate::cards::live_row_items(app, width, height);
     }
     let theme = &app.ui.theme;
 
@@ -917,26 +921,32 @@ pub fn live_rows(app: &App, width: u16, height: usize) -> Vec<Line<'static>> {
             let tail = tail.trim_matches('\n');
             if !tail.is_empty() {
                 for r in wrap_words(tail, w) {
-                    rows.push(Line::from(Span::styled(r, theme.assistant_text)));
+                    rows.push((Line::from(Span::styled(r, theme.assistant_text)), None));
                 }
             }
             let label = time_label(phase_elapsed(app), total_elapsed(app));
             let speed = speed_suffix(app, " · ");
-            rows.push(spinner_row(
-                app,
-                vec![Span::styled(format!(" Генерация... ({label}{speed})"), dim_cyan())],
+            rows.push((
+                spinner_row(
+                    app,
+                    vec![Span::styled(format!(" Генерация... ({label}{speed})"), dim_cyan())],
+                ),
+                None,
             ));
         }
         // Their own rows come from the message list.
         Some(MessageItem::ToolGenerating { .. }) => {}
         Some(MessageItem::Tool { is_running: true, .. }) => {}
         _ => {
-            rows.push(spinner_row(
-                app,
-                vec![Span::styled(
-                    format!(" Ожидание ответа... ({})", fmt_compact(total_elapsed(app))),
-                    dim_cyan(),
-                )],
+            rows.push((
+                spinner_row(
+                    app,
+                    vec![Span::styled(
+                        format!(" Ожидание ответа... ({})", fmt_compact(total_elapsed(app))),
+                        dim_cyan(),
+                    )],
+                ),
+                None,
             ));
         }
     }
@@ -953,13 +963,36 @@ fn reasoning_live(
     spinner_label: &str,
     width: usize,
     height: usize,
-) -> Vec<Line<'static>> {
+) -> Vec<(Line<'static>, Option<ClickAction>)> {
+    let label = time_label(phase_elapsed(app), total_elapsed(app));
+    let speed = speed_suffix(app, " · ");
+    let spinner = (
+        spinner_row(
+            app,
+            vec![Span::styled(format!(" {spinner_label} ({label}{speed})"), dim_cyan())],
+        ),
+        None,
+    );
+    if app.live_thought_folded {
+        app.live_thought_max.set(0);
+        let preview = crate::renderer::thought_preview(&crate::ansi::strip_ansi(text));
+        let head = if preview.is_empty() {
+            format!("▸ {title}")
+        } else {
+            format!("▸ {title}  {preview}")
+        };
+        return vec![
+            (Line::default(), None),
+            (Line::from(Span::styled(head, label_style)), Some(ClickAction::ToggleLiveThought)),
+            spinner,
+        ];
+    }
     let mut rows = vec![
-        Line::default(),
-        Line::from(Span::styled(title.to_string(), label_style)),
-        Line::default(),
+        (Line::default(), None),
+        (Line::from(Span::styled(format!("▾ {title}"), label_style)), Some(ClickAction::ToggleLiveThought)),
+        (Line::default(), Some(ClickAction::ToggleLiveThought)),
     ];
-    let max_lines = height.saturating_sub(6).max(3);
+    let max_lines = height.saturating_sub(6).min(22).max(3);
     let chars: Vec<char> = text.chars().collect();
     let keep = max_lines * width.max(1);
     let tail: String = chars[chars.len().saturating_sub(keep)..].iter().collect();
@@ -969,15 +1002,10 @@ fn reasoning_live(
     let wrapped = wrap_words(&shown, width);
     let from = wrapped.len().saturating_sub(max_lines);
     for r in &wrapped[from..] {
-        rows.push(Line::from(Span::styled(r.clone(), text_style)));
+        rows.push((Line::from(Span::styled(r.clone(), text_style)), Some(ClickAction::ToggleLiveThought)));
     }
-    rows.push(Line::default());
-    let label = time_label(phase_elapsed(app), total_elapsed(app));
-    let speed = speed_suffix(app, " · ");
-    rows.push(spinner_row(
-        app,
-        vec![Span::styled(format!(" {spinner_label} ({label}{speed})"), dim_cyan())],
-    ));
+    rows.push((Line::default(), None));
+    rows.push(spinner);
     rows
 }
 
@@ -1011,7 +1039,7 @@ pub struct Transcript {
 /// up from the newest output, at `width` columns.
 pub fn build_transcript(app: &App, width: u16, height: usize, scroll: usize) -> Transcript {
     app.prune_view_cache();
-    let live = live_rows(app, width, height);
+    let live = live_row_items(app, width, height);
     // A chat the user has scrolled back stays put while output arrives below it.
     let scroll = match app.scroll_anchor.get() {
         Some(a) if scroll > 0 && a.offset == scroll => anchored_scroll(app, &a, width, height, live.len()).unwrap_or(scroll),
@@ -1078,10 +1106,10 @@ pub fn build_transcript(app: &App, width: u16, height: usize, scroll: usize) -> 
         }
         pos += view.len;
     }
-    for (i, line) in live.into_iter().enumerate() {
+    for (i, (line, click)) in live.into_iter().enumerate() {
         let at = pos + i;
         if at >= first && at < last {
-            out.push(Row { line, click: None, anchor: (app.messages.len(), i), cols: Cols::ALL });
+            out.push(Row { line, click, anchor: (app.messages.len(), i), cols: Cols::ALL });
         }
     }
 

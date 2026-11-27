@@ -55,7 +55,7 @@ const INDENT: usize = 2;
 /// begin under the thought and the cards that led to it. Centring the column made
 /// exactly that answer jump hundreds of pixels to the right on a wide window while
 /// everything above it stayed at the edge (seen in a screenshot).
-const MEASURE: u16 = 104;
+const MEASURE: u16 = 180;
 
 /// The type column at `width`: (left offset, text width).
 fn text_geometry(width: u16) -> (usize, u16) {
@@ -69,11 +69,11 @@ mod measure_tests {
 
     #[test]
     fn prose_is_capped_on_a_wide_window_but_stays_on_the_left_margin() {
-        let (pad, inner) = text_geometry(200);
+        let (pad, inner) = text_geometry(220);
         assert_eq!(inner, MEASURE, "ширина строки не капнута");
         assert_eq!(pad, INDENT, "ответ уехал от левого края на {pad} колонок");
         // Свободное место остаётся справа, а не сдвигает колонку.
-        assert!(pad + inner as usize <= 200);
+        assert!(pad + inner as usize <= 220);
     }
 
     #[test]
@@ -98,6 +98,8 @@ const CARD_TEXT: usize = 7;
 const RESULT_ROWS: usize = 15;
 /// Rows of a room's report a card shows (it is a list of findings, not a log).
 const ROOM_RESULT_ROWS: usize = 40;
+/// Rows of an opened thought block shown at once (scrollable when longer).
+const THOUGHT_ROWS: usize = 22;
 /// Cap for an OPENED diff: every line up to this, then a note. It only exists so a
 /// rewrite of one enormous file cannot make the renderer chew for seconds.
 const MAX_DIFF_ROWS: usize = 2000;
@@ -661,8 +663,10 @@ fn answer_header(p: &Palette, width: u16, pad: usize) -> Line<'static> {
     // unreachable because no block ever created them.
     const LEFT: &str = "✦ Argent";
     const RIGHT: &str = "⧉ копировать";
+    let (_, inner) = text_geometry(width);
+    let col_right = (pad + inner as usize).min(width as usize);
     let used = pad + LEFT.chars().count() + RIGHT.chars().count();
-    let gap = (width as usize).saturating_sub(used).max(1);
+    let gap = col_right.saturating_sub(used).max(1);
     Line::from(vec![
         Span::raw(" ".repeat(pad)),
         Span::styled(LEFT, Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
@@ -708,6 +712,7 @@ fn thought_blocks(
     let w = width as usize;
 
     if !expanded {
+        app.card_max.borrow_mut().insert(idx, 0);
         let mut spans = rail;
         spans.extend(head_spans);
         let used: usize = spans.iter().map(|s| width_of(&s.content)).sum();
@@ -740,19 +745,32 @@ fn thought_blocks(
         return;
     }
 
-    // Opened: the title, then the text through the same markdown the answer uses,
-    // dimmed, behind the dotted rail.
+    // Opened: the title, then a scrollable window over the markdown behind the dotted rail.
     let inner = width.saturating_sub(CARD_PRE as u16 + 1).max(8);
-    let fp = hash_of((text_fp(text), "open", dur_bits(duration), kind));
+    let style = app.ui.style.name();
+    let block_fp = hash_of((text_fp(text), kind));
+    let raw = app.cached_block(idx, 40 + slot, block_fp, inner, || ("markdown", json!({"text": text, "style": style})));
+    let mut body: Vec<Line<'static>> = railed(&raw, &rail, true);
+    while body.last().is_some_and(|l| line_width(l) <= CARD_PRE) {
+        body.pop();
+    }
+    let total = body.len();
+    let max_off = total.saturating_sub(THOUGHT_ROWS);
+    app.card_max.borrow_mut().insert(idx, max_off);
+    let scroll_off = app.card_scroll.get(&idx).copied().unwrap_or(0).min(max_off);
+    let fp = hash_of((text_fp(text), "open", dur_bits(duration), kind, scroll_off as u64));
     let rows = app.cached_rows(idx, 30 + slot, fp, width, || {
-        let style = app.ui.style.name();
-        let raw = app.cached_block(idx, 40 + slot, fp, inner, || ("markdown", json!({"text": text, "style": style})));
         let mut v = vec![clip_line(Line::from([rail.clone(), head_spans].concat()), w)];
-        let mut body: Vec<Line<'static>> = railed(&raw, &rail, true);
-        while body.last().is_some_and(|l| line_width(l) <= CARD_PRE) {
-            body.pop();
+        let last = (scroll_off + THOUGHT_ROWS).min(total);
+        v.extend(body[scroll_off..last].iter().cloned().map(|l| clip_line(l, w)));
+        if max_off > 0 {
+            let mut spans = rail.clone();
+            spans.push(Span::styled(
+                format!("{}-{} из {total} · колесо — листать", scroll_off + 1, last),
+                Style::default().fg(p.muted).add_modifier(Modifier::ITALIC),
+            ));
+            v.push(clip_line(Line::from(spans), w));
         }
-        v.extend(body.into_iter().map(|l| clip_line(l, w)));
         v
     });
     blocks.add_cols(rows, Cols::from(CARD_PRE));
@@ -1309,18 +1327,18 @@ fn premium_spinner(app: &App, text: String) -> Line<'static> {
 
 /// Rows for whatever the agent is doing right now, below the last message (the
 /// premium look; `view::live_rows` has already ruled out "nothing is happening").
-pub(crate) fn live_rows(app: &App, width: u16, height: usize) -> Vec<Line<'static>> {
+pub(crate) fn live_row_items(app: &App, width: u16, height: usize) -> Vec<(Line<'static>, Option<ClickAction>)> {
     let p = &app.ui.palette;
     let w = width as usize;
-    let mut rows: Vec<Line<'static>> = Vec::new();
+    let mut rows: Vec<(Line<'static>, Option<ClickAction>)> = Vec::new();
     let last = app.messages.len().saturating_sub(1);
     // A stop was acknowledged: say so at once instead of leaving the old
     // spinner ("Генерация...") looking like the turn is still producing.
     if app.is_cancelling {
         if app.messages.last().is_some_and(|m| !ends_blank(m)) {
-            rows.push(Line::default());
+            rows.push((Line::default(), None));
         }
-        rows.push(premium_spinner(app, "Останавливаю… (Ctrl+C ещё раз — выйти)".to_string()));
+        rows.push((premium_spinner(app, "Останавливаю… (Ctrl+C ещё раз — выйти)".to_string()), None));
         return rows;
     }
     // The message being written is not on screen yet, so what is above it decides
@@ -1331,13 +1349,13 @@ pub(crate) fn live_rows(app: &App, width: u16, height: usize) -> Vec<Line<'stati
     match app.messages.last() {
         Some(MessageItem::Assistant { is_streaming_thinking: true, thinking, .. }) => {
             if gap_thought {
-                rows.push(Line::default());
+                rows.push((Line::default(), None));
             }
             rows.extend(thought_live(app, thinking, "◇ Анализ…", p.think, "Анализ задачи...", w, height));
         }
         Some(MessageItem::Rethink { is_streaming: true, text, .. }) => {
             if gap_thought {
-                rows.push(Line::default());
+                rows.push((Line::default(), None));
             }
             rows.extend(thought_live(app, text, "◈ Перепроверка…", p.rethink, "Стресс-тест решения...", w, height));
         }
@@ -1349,31 +1367,35 @@ pub(crate) fn live_rows(app: &App, width: u16, height: usize) -> Vec<Line<'stati
             let tail = tail.trim_matches('\n');
             if !tail.is_empty() {
                 for r in wrap_words(tail, w.saturating_sub(INDENT + 1)) {
-                    rows.push(Line::from(vec![
-                        Span::raw(" ".repeat(INDENT)),
-                        Span::styled(r, app.ui.theme.assistant_text),
-                    ]));
+                    rows.push((
+                        Line::from(vec![
+                            Span::raw(" ".repeat(INDENT)),
+                            Span::styled(r, app.ui.theme.assistant_text),
+                        ]),
+                        None,
+                    ));
                 }
             }
             let label = time_label(phase_elapsed(app), total_elapsed(app));
             let speed = speed_suffix(app, " · ");
-            rows.push(premium_spinner(app, format!("Генерация... ({label}{speed})")));
+            rows.push((premium_spinner(app, format!("Генерация... ({label}{speed})")), None));
         }
         // Their own rows come from the message list.
         Some(MessageItem::ToolGenerating { .. }) => {}
         Some(MessageItem::Tool { is_running: true, .. }) => {}
         _ => {
             if gap_wait {
-                rows.push(Line::default());
+                rows.push((Line::default(), None));
             }
-            rows.push(premium_spinner(app, format!("Ожидание ответа... ({})", fmt_compact(total_elapsed(app)))));
+            rows.push((premium_spinner(app, format!("Ожидание ответа... ({})", fmt_compact(total_elapsed(app)))), None));
         }
     }
     rows
 }
 
-/// The reasoning as it arrives: the last rows of it behind the dotted rail, then
-/// the spinner.
+/// The reasoning as it arrives: a scrollable window behind the dotted rail, following
+/// the tail by default (`live_thought_scroll == 0`), then the spinner.
+/// Clicking any thought row folds/unfolds it even while generation is still running.
 fn thought_live(
     app: &App,
     text: &str,
@@ -1382,28 +1404,81 @@ fn thought_live(
     spinner_label: &str,
     width: usize,
     height: usize,
-) -> Vec<Line<'static>> {
+) -> Vec<(Line<'static>, Option<ClickAction>)> {
     let p = &app.ui.palette;
     let rail = vec![Span::raw(" "), Span::styled(DOTS, fg(color).add_modifier(Modifier::DIM)), Span::raw(" ")];
-    let mut rows = vec![Line::from([rail.clone(), vec![Span::styled(title.to_string(), fg(color).add_modifier(Modifier::BOLD))]].concat())];
-    let max_lines = height.saturating_sub(6).max(3);
-    let inner = width.saturating_sub(CARD_PRE + 1).max(4);
-    let chars: Vec<char> = text.chars().collect();
-    let keep = max_lines * inner;
-    let tail: String = chars[chars.len().saturating_sub(keep)..].iter().collect();
-    let lines: Vec<&str> = tail.lines().collect();
-    let shown = lines[lines.len().saturating_sub(max_lines)..].join("\n");
-    let shown = if shown.is_empty() { "...".to_string() } else { shown };
-    let wrapped = wrap_words(&shown, inner);
-    let from = wrapped.len().saturating_sub(max_lines);
-    for r in &wrapped[from..] {
-        let mut spans = rail.clone();
-        spans.push(Span::styled(r.clone(), Style::default().fg(p.muted).add_modifier(Modifier::ITALIC)));
-        rows.push(Line::from(spans));
-    }
+    let chevron = Span::styled(
+        if app.live_thought_folded { "▸ " } else { "▾ " },
+        fg(color).add_modifier(Modifier::DIM),
+    );
     let label = time_label(phase_elapsed(app), total_elapsed(app));
     let speed = speed_suffix(app, " · ");
-    rows.push(premium_spinner(app, format!("{spinner_label} ({label}{speed})")));
+    let spinner = (premium_spinner(app, format!("{spinner_label} ({label}{speed})")), None);
+
+    if app.live_thought_folded {
+        app.live_thought_max.set(0);
+        let mut spans = rail;
+        spans.push(chevron);
+        spans.push(Span::styled(title.to_string(), fg(color).add_modifier(Modifier::BOLD)));
+        let used: usize = spans.iter().map(|s| width_of(&s.content)).sum();
+        let room = width.saturating_sub(used + 3);
+        let preview = thought_preview(&strip_ansi(text));
+        if !preview.is_empty() && room >= 8 {
+            let shown = if width_of(&preview) > room {
+                let mut cut = String::new();
+                let mut cw = 0;
+                for ch in preview.chars() {
+                    let c = ch.width().unwrap_or(0);
+                    if cw + c > room - 1 {
+                        break;
+                    }
+                    cut.push(ch);
+                    cw += c;
+                }
+                format!("{}…", cut.trim_end())
+            } else {
+                preview
+            };
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(
+                shown,
+                Style::default().fg(crate::theme::blend(color, p.text, 0.30)).add_modifier(Modifier::ITALIC),
+            ));
+        }
+        return vec![(clip_line(Line::from(spans), width), Some(ClickAction::ToggleLiveThought)), spinner];
+    }
+
+    let mut rows = vec![(
+        Line::from([rail.clone(), vec![chevron, Span::styled(title.to_string(), fg(color).add_modifier(Modifier::BOLD))]].concat()),
+        Some(ClickAction::ToggleLiveThought),
+    )];
+    let max_lines = height.saturating_sub(7).min(THOUGHT_ROWS).max(3);
+    let inner = width.saturating_sub(CARD_PRE + 1).max(4);
+    let trimmed = text.trim_matches('\n');
+    let shown = if trimmed.is_empty() { "..." } else { trimmed };
+    let wrapped = wrap_words(shown, inner);
+    let total = wrapped.len();
+    let max_off = total.saturating_sub(max_lines);
+    app.live_thought_max.set(max_off);
+    let back = app.live_thought_scroll.min(max_off);
+    let end = total.saturating_sub(back);
+    let from = end.saturating_sub(max_lines);
+    for r in &wrapped[from..end] {
+        let mut spans = rail.clone();
+        spans.push(Span::styled(r.clone(), Style::default().fg(p.muted).add_modifier(Modifier::ITALIC)));
+        rows.push((Line::from(spans), Some(ClickAction::ToggleLiveThought)));
+    }
+    if max_off > 0 {
+        let hint = if back > 0 {
+            format!("{}-{} из {total} · колесо ↓ к новым", from + 1, end)
+        } else {
+            format!("{}-{} из {total} · колесо ↑ листать", from + 1, end)
+        };
+        let mut spans = rail.clone();
+        spans.push(Span::styled(hint, Style::default().fg(p.muted).add_modifier(Modifier::ITALIC)));
+        rows.push((Line::from(spans), Some(ClickAction::ToggleLiveThought)));
+    }
+    rows.push(spinner);
     rows
 }
 
@@ -1473,5 +1548,66 @@ mod tests {
         assert_eq!(plural_rows(5), "строк");
         assert_eq!(plural_rows(11), "строк");
         assert_eq!(plural_rows(21), "строка");
+    }
+
+    #[test]
+    fn live_thought_scrolls_when_longer_than_window() {
+        let mut app = App::new();
+        let text = (1..=30).map(|i| format!("thought line {i}")).collect::<Vec<_>>().join("\n");
+        let lines_tail = thought_live(&app, &text, "◇ Анализ…", Color::Cyan, "Анализ...", 80, 14);
+        let tail_plain: Vec<String> = lines_tail
+            .iter()
+            .map(|(l, _)| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(tail_plain.iter().any(|r| r.contains("thought line 30")));
+        assert!(!tail_plain.iter().any(|r| r.contains("thought line 1\n") || r.ends_with("thought line 1")));
+        let max = app.live_thought_max.get();
+        assert!(max > 0);
+
+        app.live_thought_scroll = max;
+        let lines_top = thought_live(&app, &text, "◇ Анализ…", Color::Cyan, "Анализ...", 80, 14);
+        let top_plain: Vec<String> = lines_top
+            .iter()
+            .map(|(l, _)| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(top_plain.iter().any(|r| r.ends_with("thought line 1")));
+        assert!(top_plain.iter().any(|r| r.contains("колесо ↓ к новым")));
+    }
+
+    #[test]
+    fn wait_heartbeat_keeps_pre_sleep_answer_unfolded_after_wakeup() {
+        let mut app = App::new();
+        let tool = |name: &str| MessageItem::Tool {
+            name: name.to_string(),
+            args: Default::default(),
+            result: Some("ok".to_string()),
+            duration_secs: Some(0.1),
+            expanded: false,
+            is_running: false,
+        };
+        let answer = |text: &str| MessageItem::Assistant {
+            content: text.to_string(),
+            thinking: String::new(),
+            thinking_expanded: false,
+            is_streaming_thinking: false,
+            is_streaming_content: false,
+            thinking_duration: None,
+            thinking_start: None,
+            stream: Default::default(),
+        };
+        app.messages = vec![
+            MessageItem::User("run build".to_string()),
+            tool("run_command"),
+            tool("wait_heartbeat"),
+            answer("Запустил сборку, жду."),
+            MessageItem::Notice("[System: автоход через 0.5с: [Heartbeat пробуждение]]".to_string()),
+            tool("read_background_command"),
+            answer("Сборка завершена."),
+        ];
+        app.fold_finished_turn();
+        // Phase 1 folds [1..3) -> answer at 3 stays visible.
+        // Phase 2 folds [4..6) -> final answer at 6 stays visible.
+        assert_eq!(app.fold_groups.get(&1).map(|g| g.end), Some(3));
+        assert_eq!(app.fold_groups.get(&4).map(|g| g.end), Some(6));
     }
 }

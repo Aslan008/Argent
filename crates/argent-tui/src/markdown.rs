@@ -636,8 +636,8 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
         // ── rule ────────────────────────────────────────────────────────────
         if is_rule(line) {
             out.push(Line::from(Span::styled(
-                "─".repeat(width.min(78)),
-                Style::default().fg(MUTED),
+                "─".repeat(width.max(1)),
+                Style::default().fg(Color::Rgb(55, 62, 71)),
             )));
             i += 1;
             continue;

@@ -83,3 +83,27 @@ def test_the_global_setting_is_untouched_by_a_scope(globals):
     with config.thinking_scope("off"):
         assert config.get_thinking_mode() == "off"
     assert config.get_thinking_mode() == "on"
+
+
+def test_compaction_override_restores_previous_thinking(globals, monkeypatch):
+    from types import SimpleNamespace
+    from src.agent import service_llm, trimmer
+
+    globals["thinking_mode"] = "on"
+    globals["reasoning_effort"] = "high"
+    globals["compaction_thinking_auto"] = True
+    globals["compaction_thinking_level"] = "low"
+
+    seen = {}
+
+    def fake_run(prompt, per_call_timeout=120.0, ui=None):
+        seen["mode"] = config.get_thinking_mode()
+        seen["effort"] = config.get_reasoning_effort()
+        return SimpleNamespace(text="summary", reason=None)
+
+    monkeypatch.setattr(service_llm, "run", fake_run)
+    out = trimmer._summarize_with_llm("log", None, "", "dummy-model")
+    assert out == "summary"
+    assert seen == {"mode": "on", "effort": "low"}
+    assert config.get_thinking_mode() == "on"
+    assert config.get_reasoning_effort() == "high"

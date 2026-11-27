@@ -252,7 +252,7 @@ fn the_toolbar_keeps_its_click_targets() {
     let x = row(&buf, y).find("zai:glm").unwrap() as u16;
     assert_eq!(app.get_clicked_action(x + 2, y), Some(ClickAction::OpenModelPicker));
     let t = row(&buf, y).find("think").unwrap() as u16;
-    assert_eq!(app.get_clicked_action(t + 2, y), Some(ClickAction::CycleThinkingLevel));
+    assert_eq!(app.get_clicked_action(t + 2, y), Some(ClickAction::OpenThinkingStudio));
 }
 
 #[test]
@@ -264,8 +264,8 @@ fn the_context_gauge_fills_and_changes_colour() {
     let (buf, _) = draw(&app, 120, 20);
     let y = buf.area.height - 1;
     let r = row(&buf, y);
-    assert!(r.contains("▰▰▰▰▰▰") || r.contains("▰▰▰▰▰▱"), "{r}");
-    let x = r.chars().position(|c| c == '▰').unwrap() as u16;
+    assert!(r.contains("━━━━━━━━━"), "{r}");
+    let x = r.chars().position(|c| c == '━').unwrap() as u16;
     assert_eq!(buf[(x, y)].fg, Palette::default().danger);
 }
 
@@ -460,4 +460,159 @@ fn the_panel_never_overflows_its_row() {
     for y in 0..buf.area.height {
         assert!(row(&buf, y).chars().count() <= 30);
     }
+}
+
+#[test]
+fn live_thought_can_be_folded_by_click_during_streaming() {
+    let mut app = premium_app();
+    let text = (1..=30).map(|i| format!("step {i}: checking invariants")).collect::<Vec<_>>().join("\n");
+    app.handle_event(ArgentEvent::Thinking(text));
+
+    let (buf, _) = draw(&app, 80, 24);
+    let hdr_y = find(&buf, "◇ Анализ…");
+    assert_eq!(app.get_clicked_action(6, hdr_y), Some(ClickAction::ToggleLiveThought));
+    assert!(app.live_thought_max.get() > 0);
+
+    // Folding during streaming collapses to one header row and clears scroll interception.
+    app.live_thought_folded = true;
+    let (buf_folded, _) = draw(&app, 80, 24);
+    let folded_y = find(&buf_folded, "▸ ◇ Анализ…");
+    assert_eq!(app.get_clicked_action(6, folded_y), Some(ClickAction::ToggleLiveThought));
+    assert_eq!(app.live_thought_max.get(), 0);
+    assert!(!rows(&buf_folded).iter().any(|r| r.contains("step 20:")));
+    assert!(!rows(&buf_folded).iter().any(|r| r.contains("колесо")));
+
+    // Keyboard toggles also act on the live thought while streaming.
+    app.toggle_last_reasoning();
+    assert!(!app.live_thought_folded);
+    assert!(app.toggle_focused_block());
+    assert!(app.live_thought_folded);
+
+    // Starting content resets live_thought_folded for future turns.
+    app.handle_event(ArgentEvent::Content("Done.".into()));
+    assert!(!app.live_thought_folded);
+}
+
+#[test]
+fn live_thought_wheel_spills_over_to_chat_at_boundary() {
+    use std::time::{Duration, Instant};
+
+    let mut app = premium_app();
+    for i in 0..30 {
+        app.messages.push(MessageItem::User(format!("msg {i}")));
+        app.messages.push(MessageItem::assistant(format!("reply {i}"), ""));
+    }
+    let thought = (1..=25).map(|i| format!("thought {i}")).collect::<Vec<_>>().join("\n");
+    app.handle_event(ArgentEvent::Thinking(thought));
+
+    let (buf, _) = draw(&app, 80, 24);
+    let y = find(&buf, "◇ Анализ…") + 1;
+    app.set_mouse_pos(10, y);
+
+    let max = app.live_thought_max.get();
+    assert!(max > 0);
+    app.live_thought_scroll = max;
+
+    // Already at top of live thought: wheel up must spill over to chat scroll.
+    let t0 = Instant::now();
+    app.wheel(true, t0);
+    assert!(app.scroll_offset > 0, "chat should scroll up when live thought hits top");
+
+    // Reset live_thought_scroll to tail (0): wheel down over live thought must scroll chat back down.
+    app.live_thought_scroll = 0;
+    let before = app.scroll_offset;
+    app.wheel(false, t0 + Duration::from_millis(200));
+    assert!(app.scroll_offset < before, "chat should scroll down when live thought is at tail");
+}
+
+#[test]
+fn tool_card_wheel_and_page_focused_card_spill_over_at_boundary() {
+    use std::time::Instant;
+
+    let mut app = premium_app();
+    for i in 0..30 {
+        app.messages.push(MessageItem::User(format!("msg {i}")));
+    }
+    let out = (1..=40).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+    app.messages.push(MessageItem::Tool {
+        name: "run_command".into(),
+        args: Default::default(),
+        result: Some(out),
+        duration_secs: Some(0.2),
+        expanded: false,
+        is_running: false,
+    });
+    let tool_idx = app.messages.len() - 1;
+    app.focus_idx = Some(tool_idx);
+
+    let (buf, _) = draw(&app, 80, 24);
+    let y = find(&buf, "line 1");
+    app.set_mouse_pos(10, y);
+
+    // At top of tool card (card_scroll == 0): wheel up & PageUp must spill over to chat.
+    assert!(!app.page_focused_card(true));
+    app.wheel(true, Instant::now());
+    assert!(app.scroll_offset > 0, "wheel up at tool card top should scroll chat");
+}
+
+#[test]
+fn assistant_answer_below_expanded_thinking_does_not_trap_wheel() {
+    use std::time::Instant;
+
+    let mut app = premium_app();
+    for i in 0..20 {
+        app.messages.push(MessageItem::User(format!("msg {i}")));
+    }
+    let thinking = (1..=35).map(|i| format!("think {i}")).collect::<Vec<_>>().join("\n");
+    let answer = (1..=10).map(|i| format!("answer_marker_{i}")).collect::<Vec<_>>().join("\n\n");
+    app.messages.push(MessageItem::Assistant {
+        content: answer,
+        thinking,
+        thinking_expanded: true,
+        is_streaming_thinking: false,
+        is_streaming_content: false,
+        thinking_duration: Some(1.0),
+        thinking_start: None,
+        stream: Default::default(),
+    });
+    let idx = app.messages.len() - 1;
+
+    let (buf, _) = draw(&app, 80, 35);
+    let ans_y = find(&buf, "answer_marker_8");
+    app.set_mouse_pos(10, ans_y);
+    app.wheel(true, Instant::now());
+    assert_eq!(app.card_scroll.get(&idx).copied().unwrap_or(0), 0);
+    assert!(app.scroll_offset > 0, "scrolling over answer text should scroll chat, not thinking card");
+}
+
+#[test]
+fn sub_view_overlay_captures_wheel_and_inline_does_not() {
+    use std::time::Instant;
+
+    let mut app = premium_app();
+    for i in 0..30 {
+        app.messages.push(MessageItem::User(format!("msg {i}")));
+    }
+    app.open_sub_view(1);
+    if let Some(sv) = app.sub_view.as_mut() {
+        sv.lines = (1..=60).map(|i| format!("sub line {i}")).collect();
+    }
+
+    // Narrow screen -> modal overlay -> wheel scrolls sub_view, not chat.
+    draw(&app, 80, 24);
+    assert!(!app.inline_view_active.get());
+    app.wheel(true, Instant::now());
+    assert!(app.sub_view.as_ref().unwrap().scroll > 0);
+    assert_eq!(app.scroll_offset, 0);
+
+    // Wide screen with inline side panel -> wheel over chat scrolls chat, not sub_view.
+    app.side_panel_open = true;
+    app.side_panel_inline = true;
+    draw(&app, 140, 24);
+    assert!(app.inline_view_active.get());
+    let prev_sub = app.sub_view.as_ref().unwrap().scroll;
+    app.set_mouse_pos(10, 5);
+    app.wheel(true, Instant::now());
+    assert_eq!(app.sub_view.as_ref().unwrap().scroll, prev_sub);
+    assert!(app.scroll_offset > 0);
 }

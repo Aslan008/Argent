@@ -17,7 +17,6 @@ from typing import Callable, Optional, Dict, Any, List
 from src.bridge.session import AgentSession
 from src.cli.commands import dispatch_command, CommandContext, CommandResult
 from src.cli.cli_prompt import expand_file_mentions
-from argent.session import save_session
 from argent.config import get_provider
 
 _ANSI_STRIP_RE = re.compile(r'\x1b\[[0-9;]*[a-zA-Z]')
@@ -1366,8 +1365,10 @@ class ReplBridge:
         try:
             import argent.config as _cfg
             configured_max = _cfg.get_context_window()
+            state["orchestrator_enabled"] = bool(_cfg.get_orchestrator_enabled())
         except Exception:
             configured_max = 32768
+            state["orchestrator_enabled"] = False
         ctx_usage = state.get("context", {})
         state["ctx_tokens"] = ctx_usage.get("tokens", 0)
         state["ctx_max"] = ctx_usage.get("max") or configured_max
@@ -1619,6 +1620,407 @@ class ReplBridge:
         import argent.config as _cfg
         return list(_cfg.THINKING_LEVELS)
 
+    def fetch_provider_models(self, provider_name: str) -> str:
+        """Return JSON list of available models for `provider_name` (non-throwing)."""
+        import json
+        import argent.config as _cfg
+        from argent.providers import create_provider
+
+        prov = _cfg.normalize_provider_name(provider_name or _cfg.get_provider())
+        models: List[str] = []
+        try:
+            p = create_provider(prov)
+            models = [str(m) for m in (p.list_models() or []) if m]
+        except Exception:
+            models = []
+        saved = _cfg.get_model_for_provider(prov)
+        if saved and saved not in models:
+            models.insert(0, saved)
+        return json.dumps(models, ensure_ascii=False)
+
+    def get_model_studio_state(self) -> str:
+        """Return JSON snapshot for the unified Model & Orchestrator Studio modal."""
+        import json
+        import argent.config as _cfg
+
+        prov = _cfg.get_provider()
+        mod = _cfg.get_current_model()
+        tier_ov = _cfg.get_model_category_override() or "auto"
+        thinking = _cfg.get_thinking_level() or "auto"
+        ctx_win = int(_cfg.get_context_window() or 32768)
+        providers = [
+            "ollama", "openrouter", "claude", "deepseek", "gemini",
+            "zai", "koboldcpp", "openaicompat", "xkiro", "wormsoft",
+        ]
+        if prov and prov not in providers:
+            providers.insert(0, prov)
+        try:
+            models = json.loads(self.fetch_provider_models(prov))
+        except Exception:
+            models = [mod] if mod else []
+
+        payload = {
+            "orchestrator_enabled": bool(_cfg.get_orchestrator_enabled()),
+            "providers": providers,
+            "thinking_levels": list(_cfg.THINKING_LEVELS),
+            "tier_overrides": ["auto", "tiny", "small", "medium", "large", "cloud", "moe"],
+            "main": {
+                "provider": prov,
+                "model": mod,
+                "context_window": ctx_win,
+                "thinking": thinking,
+                "tier_override": tier_ov,
+            },
+            "roles": _cfg.get_all_role_models(),
+            "models": models,
+        }
+        return json.dumps(payload, ensure_ascii=False)
+
+    def apply_model_studio(self, payload_json: str) -> str:
+        """Persist and apply Model & Orchestrator Studio changes to config and live agent."""
+        import json
+        import argent.config as _cfg
+
+        data = json.loads(payload_json or "{}")
+        if "orchestrator_enabled" in data:
+            _cfg.set_orchestrator_enabled(bool(data["orchestrator_enabled"]))
+
+        main = data.get("main") or {}
+        if isinstance(main, dict):
+            new_prov = _cfg.normalize_provider_name(main.get("provider") or _cfg.get_provider())
+            new_mod = (main.get("model") or "").strip()
+            if new_prov and new_prov != _cfg.get_provider():
+                _cfg.set_provider(new_prov)
+                if getattr(self, "agent", None) is not None:
+                    self.agent.provider = new_prov
+            if new_mod:
+                _cfg.set_current_model(new_mod, new_prov or None)
+                if getattr(self, "agent", None) is not None:
+                    self.agent.model_name = new_mod
+
+            if "context_window" in main and main["context_window"]:
+                try:
+                    ctx_val = max(2048, int(main["context_window"]))
+                    _cfg.set_context_window(ctx_val)
+                except (TypeError, ValueError):
+                    pass
+
+            tier_ov = (main.get("tier_override") or "auto").strip().lower()
+            _cfg.set_model_category_override(None if tier_ov in ("", "auto") else tier_ov)
+
+            thinking = (main.get("thinking") or "").strip().lower()
+            if thinking:
+                _cfg.set_thinking_level(thinking)
+
+            if getattr(self, "agent", None) is not None:
+                self.agent.refresh_tier()
+
+        roles = data.get("roles") or {}
+        if isinstance(roles, dict):
+            for role_name in _cfg.ORCHESTRATOR_ROLES:
+                rcfg = roles.get(role_name)
+                if not isinstance(rcfg, dict):
+                    continue
+                _cfg.set_role_model_config(
+                    role_name,
+                    provider=str(rcfg.get("provider") or ""),
+                    model=str(rcfg.get("model") or ""),
+                    thinking=str(rcfg.get("thinking") or ""),
+                    context_window=int(rcfg.get("context_window") or 0),
+                )
+
+        try:
+            from src.cli.sound import play_sound
+            play_sound("done")
+        except Exception:
+            pass
+        return self.get_model_studio_state()
+
+    def get_workspace_changes(self) -> str:
+        """Return JSON list of modified/untracked files from git status --porcelain."""
+        import json
+        import subprocess
+
+        items: List[Dict[str, str]] = []
+        try:
+            proc = subprocess.run(
+                ["git", "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=3,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    if len(line) < 4:
+                        continue
+                    st = line[:2].strip() or "M"
+                    path = line[3:].strip().strip('"')
+                    if " -> " in path:
+                        path = path.split(" -> ", 1)[1]
+                    items.append({"status": st, "path": path})
+                    if len(items) >= 50:
+                        break
+        except Exception:
+            pass
+        return json.dumps(items, ensure_ascii=False)
+
+    def get_file_diff(self, path: str) -> str:
+        """Return unified diff (or new-file preview) for `path` for the side panel."""
+        import subprocess
+        from pathlib import Path
+
+        rel = (path or "").strip()
+        if not rel:
+            return ""
+        try:
+            proc = subprocess.run(
+                ["git", "diff", "HEAD", "--", rel],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=3,
+            )
+            out = (proc.stdout or "").strip()
+            if not out:
+                proc2 = subprocess.run(
+                    ["git", "diff", "--", rel],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=3,
+                )
+                out = (proc2.stdout or "").strip()
+            if not out:
+                p = Path(rel)
+                if p.is_file():
+                    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()[:200]
+                    out = "\n".join(f"+{ln}" for ln in lines)
+            return "\n".join(out.splitlines()[:400])
+        except Exception as e:
+            return f"Diff error: {e}"
+
+    def get_extensions_state(self) -> str:
+        """Return JSON with MCP servers, skills, and plugins for the side panel."""
+        import json
+        import argent.config as _cfg
+        from argent.hook_manager import hook_manager
+        from argent.skill_manager import skill_manager
+
+        mcp_items = []
+        for s in _cfg.get_mcp_servers(include_disabled=True):
+            if not isinstance(s, dict):
+                continue
+            mcp_items.append({
+                "name": str(s.get("name") or ""),
+                "type": str(s.get("type") or "stdio"),
+                "enabled": s.get("enabled", True) is not False,
+                "detail": str(s.get("command") or s.get("url") or ""),
+            })
+
+        skills_items = [
+            {
+                "name": str(sk.get("name") or ""),
+                "kind": str(sk.get("kind") or "flat"),
+                "enabled": bool(sk.get("enabled", True)),
+                "detail": str(sk.get("description") or ""),
+            }
+            for sk in skill_manager.list_skills(include_disabled=True)
+        ]
+
+        plugins_items = [
+            {
+                "name": str(pl.get("name") or ""),
+                "enabled": bool(pl.get("enabled", True)),
+                "detail": str(pl.get("path") or ""),
+            }
+            for pl in hook_manager.list_plugins()
+        ]
+        return json.dumps(
+            {"mcp": mcp_items, "skills": skills_items, "plugins": plugins_items},
+            ensure_ascii=False,
+        )
+
+    def toggle_extension(self, kind: str, name: str) -> str:
+        """Toggle enabled state for an MCP server, skill, or plugin."""
+        import argent.config as _cfg
+        from argent.hook_manager import hook_manager
+
+        k = (kind or "").strip().lower()
+        if k == "mcp":
+            _cfg.toggle_mcp_server(name)
+        elif k == "skill":
+            disabled = list(_cfg.get_disabled_skills())
+            if name in disabled:
+                disabled = [s for s in disabled if s != name]
+            else:
+                disabled.append(name)
+            _cfg.set_disabled_skills(disabled)
+        elif k == "plugin":
+            hook_manager.toggle_plugin(name)
+        return self.get_extensions_state()
+
+    def delete_extension(self, kind: str, name: str) -> str:
+        """Permanently delete an MCP entry, skill file/folder, or plugin file."""
+        import argent.config as _cfg
+        from argent.hook_manager import hook_manager
+        from argent.skill_manager import skill_manager
+
+        k = (kind or "").strip().lower()
+        if k == "mcp":
+            _cfg.remove_mcp_server(name)
+        elif k == "skill":
+            skill_manager.delete_skill(name)
+        elif k == "plugin":
+            hook_manager.delete_plugin(name)
+        return self.get_extensions_state()
+
+    def get_thinking_studio_state(self) -> str:
+        """Return JSON snapshot of all Thinking / Reasoning settings."""
+        import json
+        import argent.config as _cfg
+
+        budget = _cfg.get_thinking_budget()
+        payload = {
+            "thinking_mode": (_cfg.get_thinking_mode() or "auto").strip().lower(),
+            "reasoning_effort": (_cfg.get_reasoning_effort() or "auto").strip().lower(),
+            "thinking_budget": int(budget) if budget else 0,
+            "thinking_rethink": bool(_cfg.get_thinking_rethink()),
+            "thinking_display_mode": (_cfg.get_thinking_display_mode() or "summary").strip().lower(),
+            "strip_reasoning": bool(_cfg.get_strip_reasoning()),
+            "compaction_thinking_auto": bool(_cfg.get_compaction_thinking_auto()),
+            "compaction_thinking_level": (_cfg.get_compaction_thinking_level() or "low").strip().lower(),
+            "mcp_server_allow_edit": bool(_cfg.get_mcp_server_allow_edit()),
+            "mcp_server_max_effort": (_cfg.get_mcp_server_max_effort() or "high").strip().lower(),
+            "mcp_server_default_effort": (_cfg.get_mcp_server_default_effort() or "inherit").strip().lower(),
+            "mcp_server_max_turns": int(_cfg.get_mcp_server_max_turns()),
+        }
+        return json.dumps(payload, ensure_ascii=False)
+
+    def apply_thinking_studio(self, payload_json: str) -> str:
+        """Persist Thinking Studio settings to config."""
+        import json
+        import argent.config as _cfg
+
+        data = json.loads(payload_json or "{}")
+        mode = str(data.get("thinking_mode") or "auto").strip().lower()
+        if mode in ("auto", "on", "off"):
+            _cfg.set_thinking_mode(mode)
+
+        effort = str(data.get("reasoning_effort") or "auto").strip().lower()
+        _cfg.set_reasoning_effort(None if effort in ("", "auto") else effort)
+
+        try:
+            budget = int(data.get("thinking_budget") or 0)
+        except (TypeError, ValueError):
+            budget = 0
+        _cfg.set_thinking_budget(None if budget <= 0 else budget)
+
+        if "thinking_rethink" in data:
+            _cfg.set_thinking_rethink(bool(data["thinking_rethink"]))
+
+        disp = str(data.get("thinking_display_mode") or "summary").strip().lower()
+        if disp in ("summary", "full"):
+            _cfg.set_thinking_display_mode(disp)
+
+        if "strip_reasoning" in data:
+            _cfg.set_strip_reasoning(bool(data["strip_reasoning"]))
+
+        if "compaction_thinking_auto" in data:
+            from argent.config_parts.thinking_and_agents import set_compaction_thinking_auto
+            set_compaction_thinking_auto(bool(data["compaction_thinking_auto"]))
+
+        if "compaction_thinking_level" in data:
+            from argent.config_parts.thinking_and_agents import set_compaction_thinking_level
+            set_compaction_thinking_level(str(data["compaction_thinking_level"] or "low"))
+
+        if "mcp_server_allow_edit" in data:
+            _cfg.set_mcp_server_allow_edit(bool(data["mcp_server_allow_edit"]))
+
+        if "mcp_server_max_effort" in data:
+            _cfg.set_mcp_server_max_effort(str(data["mcp_server_max_effort"] or "high"))
+
+        if "mcp_server_default_effort" in data:
+            def_eff = str(data["mcp_server_default_effort"] or "").strip().lower()
+            _cfg.set_mcp_server_default_effort("" if def_eff in ("", "inherit") else def_eff)
+
+        if "mcp_server_max_turns" in data:
+            _cfg.set_mcp_server_max_turns(data["mcp_server_max_turns"])
+
+        try:
+            from src.cli.sound import play_sound
+            play_sound("done")
+        except Exception:
+            pass
+        return self.get_thinking_studio_state()
+
+    def get_sessions_state(self) -> str:
+        """Return JSON list of saved sessions grouped into current cwd vs other directories."""
+        import json
+        from argent.session import _matches_cwd, format_relative_time, format_short_path, list_sessions
+
+        cwd_now = os.getcwd()
+        norm_now = os.path.normcase(os.path.abspath(cwd_now))
+        cur_id = getattr(getattr(self, "agent", None), "session_id", None) or ""
+
+        here = []
+        other = []
+        for s in list_sessions():
+            sid = str(s.get("id") or "")
+            scwd = str(s.get("cwd") or "")
+            label = str(s.get("label") or s.get("branch_name") or "").strip()
+            preview = str(s.get("preview") or "").strip().replace("\n", " ")
+            title = label or preview[:48] or sid
+            entry = {
+                "id": sid,
+                "title": title,
+                "preview": preview[:70],
+                "rel_time": format_relative_time(s.get("saved_at") or ""),
+                "cwd": scwd,
+                "short_cwd": format_short_path(scwd) if scwd else "",
+                "model": str(s.get("model") or ""),
+                "msg_count": int(s.get("messages") or s.get("msg_count") or 0),
+                "is_current": bool(cur_id and sid == cur_id),
+            }
+            if scwd and _matches_cwd(scwd, norm_now):
+                here.append(entry)
+            else:
+                other.append(entry)
+        return json.dumps(
+            {
+                "current_cwd": cwd_now,
+                "current_id": cur_id,
+                "here": here[:40],
+                "other": other[:40],
+            },
+            ensure_ascii=False,
+        )
+
+    def switch_session(self, session_id: str, change_dir: bool = False) -> str:
+        """Restore a saved session by id, optionally switching os.getcwd() first."""
+        import json
+        from argent.session import list_sessions
+        from src.cli.commands.session_commands import restore_session
+
+        if getattr(self, "is_running", False):
+            return json.dumps({"ok": False, "error": "Дождитесь завершения хода перед сменой сессии."})
+
+        meta = next((s for s in list_sessions() if s.get("id") == session_id), None)
+        if not meta:
+            return json.dumps({"ok": False, "error": f"Сессия '{session_id}' не найдена."})
+
+        target_cwd = str(meta.get("cwd") or "").strip()
+        if change_dir and target_cwd and os.path.isdir(target_cwd):
+            os.chdir(target_cwd)
+
+        ok = restore_session(self.agent, meta)
+        if not ok:
+            return json.dumps({"ok": False, "error": "Не удалось загрузить сессию."})
+        return json.dumps({"ok": True, "id": session_id, "cwd": os.getcwd()}, ensure_ascii=False)
+
     def get_command_completions(self) -> List[Dict[str, str]]:
         """Return commands, aliases and documented subcommands for TUI completion.
 
@@ -1642,54 +2044,24 @@ class ReplBridge:
         return res
 
     def _session_state(self) -> dict:
-        """What belongs to the conversation but is not a message.
-
-        Today that is the checklist. The messages came back on restore while the list
-        did not, so the agent's own notes vanished under a history that still talked
-        about them, and the panel went blank mid-plan.
-        """
-        state = {}
+        """What belongs to the conversation but is not a message: the checklist
+        and the `/back` record. Kept as a method for callers that already use
+        it; the assembly itself lives in `argent.session_persist`."""
         try:
-            from src.agent.todos import TODOS
+            from argent.session_persist import session_state
 
-            snap = TODOS.snapshot("main")
-            if snap:
-                state["todos"] = json.dumps(snap, ensure_ascii=False)
+            return session_state(self.agent)
         except Exception:
-            pass
-        # "Вернуться сюда" is not a memory of one process: the last turn's text,
-        # checkpoint and starting index ride along, so the button still works
-        # after Argent is restarted and the session is restored.
-        try:
-            rewind = self.agent.export_rewind_state()
-            if rewind:
-                state["rewind"] = rewind
-        except Exception:
-            pass
-        return state
+            return {}
 
     def _auto_save_session(self) -> None:
         try:
-            # The spend rides along: a session restored without it starts its
-            # counters at zero, and the last task's cost is then unknowable.
-            try:
-                from argent.usage_tracker import usage as _usage
+            from argent.session_persist import save_agent_session
 
-                usage_snapshot = _usage.snapshot()
-            except Exception:
-                usage_snapshot = {}
-            saved_id = save_session(
-                getattr(self.agent, "messages", []),
-                {
-                    "model": getattr(self.agent, "model_name", "unknown"),
-                    "provider": get_provider(),
-                },
-                session_id=getattr(self.agent, "session_id", None),
-                usage=usage_snapshot,
-                state=self._session_state(),
-            )
+            # The spend, the todo list, the rewind record and the branch block
+            # all ride along; one save path means none of them can be dropped.
+            saved_id = save_agent_session(self.agent)
             if saved_id:
-                self.agent.session_id = saved_id
                 try:
                     self.session.link_trace_session(saved_id)
                 except Exception:

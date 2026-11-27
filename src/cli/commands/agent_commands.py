@@ -1014,15 +1014,25 @@ def handle_rooms(ctx: CommandContext) -> CommandResult:
 def handle_browser(ctx: CommandContext) -> CommandResult:
     parts = ctx.user_input.strip().split()
     if len(parts) == 1:
-        from argent.config import get_browser_mode, get_browser_name, get_browser_state_mode, get_effective_browser_state_mode
-        from argent.browser_detect import detect_browsers
+        from argent.config import (
+            get_browser_engine, get_browser_mode, get_browser_name,
+            get_browser_state_mode, get_effective_browser_state_mode,
+        )
+        from argent.browser_detect import detect_browsers, find_obscura
         mode = get_browser_mode()
+        engine = get_browser_engine()
         name = get_browser_name()
         state_mode = get_browser_state_mode()
         effective = get_effective_browser_state_mode()
         browsers = detect_browsers()
+        obscura = find_obscura()
         print_system(f"Режим браузера: [bold cyan]{mode}[/bold cyan]")
-        print_system(f"Selected Browser: [bold cyan]{name}[/bold cyan]")
+        print_system(f"Движок (isolated): [bold cyan]{engine}[/bold cyan]")
+        if obscura:
+            print_system(f"Obscura: [bold green]{obscura.exe_path}[/bold green]")
+        else:
+            print_system("Obscura: [dim]не найден (можно указать: /browser obscura <путь>)[/dim]")
+        print_system(f"Selected Browser (user): [bold cyan]{name}[/bold cyan]")
         state_label = state_mode if state_mode != "auto" else f"auto → {effective}"
         print_system(f"State extraction: [bold cyan]{state_label}[/bold cyan]")
         if browsers:
@@ -1031,14 +1041,43 @@ def handle_browser(ctx: CommandContext) -> CommandResult:
                 print_system(f"  - [bold yellow]{b.key}[/bold yellow]: {b.exe_path}")
         else:
             print_system("[dim]Браузеров на основе Chromium не найдено.[/dim]")
-        print_system("\nUsage: /browser user | isolated | chrome | yandex | edge | brave | auto | a11y | dom")
+        print_system("\nUsage: /browser user | isolated | obscura [path] | chromium | chrome | yandex | edge | brave | auto | a11y | dom")
+    elif parts[1] == "obscura":
+        from argent.browser_detect import find_obscura, resolve_obscura_executable
+        from argent.config import set_browser_engine, set_browser_mode, set_obscura_path
+
+        if len(parts) > 2:
+            raw_path = ctx.user_input.strip().split(None, 2)[2]
+            resolved = resolve_obscura_executable(raw_path)
+            if not resolved:
+                print_error(f"Файл Obscura не найден по пути: {raw_path}")
+                return CommandResult.continue_loop()
+            set_obscura_path(resolved)
+
+        set_browser_engine("obscura")
+        set_browser_mode("isolated")
+        obscura = find_obscura()
+        if obscura:
+            print_system(f"Движок браузера: [bold green]Obscura[/bold green] ({obscura.exe_path}).")
+        else:
+            print_system(
+                "[yellow]Движок переключён на Obscura, но obscura.exe не найден.[/yellow] "
+                "Укажите путь командой `/browser obscura D:\\Obscura` — до тех пор будет использоваться Playwright Chromium."
+            )
+    elif parts[1] in ("chromium", "playwright"):
+        from argent.config import set_browser_engine, set_browser_mode
+        set_browser_engine("chromium")
+        set_browser_mode("isolated")
+        print_system("Движок браузера: [bold yellow]Playwright Chromium[/bold yellow] (режим isolated).")
     elif parts[1] in ("user", "isolated"):
-        from argent.config import set_browser_mode
+        from argent.config import get_browser_engine, set_browser_mode
         set_browser_mode(parts[1])
         if parts[1] == "user":
             print_system("Режим браузера: [bold green]ВАШ[/bold green] — модель работает в вашем браузере через CDP.")
         else:
-            print_system("Режим браузера: [bold yellow]ИЗОЛИРОВАННЫЙ[/bold yellow] — модель работает в Playwright Chromium.")
+            eng = get_browser_engine()
+            label = "Obscura" if eng == "obscura" else "Playwright Chromium"
+            print_system(f"Режим браузера: [bold yellow]ИЗОЛИРОВАННЫЙ[/bold yellow] — движок {label}.")
     elif parts[1] in ("chrome", "yandex", "edge", "brave"):
         from argent.config import set_browser_name, set_browser_mode
         set_browser_name(parts[1])
@@ -1054,5 +1093,5 @@ def handle_browser(ctx: CommandContext) -> CommandResult:
         set_browser_state_mode("auto")
         print_system("State extraction: [bold green]auto[/bold green] — выбирается по tier модели (a11y для крупных, dom для мелких).")
     else:
-        print_error(f"Неизвестный вариант: {parts[1]}. Допустимые: user, isolated, chrome, yandex, edge, brave, auto, a11y, dom")
+        print_error(f"Неизвестный вариант: {parts[1]}. Допустимые: user, isolated, obscura, chromium, chrome, yandex, edge, brave, auto, a11y, dom")
     return CommandResult.continue_loop()

@@ -88,15 +88,18 @@ class TestBlocks:
     def test_a_fenced_block_is_a_card_with_its_language(self):
         out = premium()
         rows = plain(out).split("\n")
-        label = next(i for i, r in enumerate(rows) if "▍ python" in r)
+        label = next(i for i, r in enumerate(rows) if r.strip() == "python")
+        assert set(rows[label - 1]) == {"▄"}
         assert "def f(x):" in rows[label + 1]
         assert "return x * 2" in rows[label + 2]
-        assert "48;2;22;27;34" in out, "the card is a tinted panel"
+        assert set(rows[label + 3]) == {"▀"}
+        assert not any(r.lstrip().startswith(("╭", "│", "╰")) for r in rows[label:label + 4])
+        assert "48;2;36;44;56" in out, "the card uses a harmonious tinted background"
 
     def test_every_card_row_spans_the_whole_width(self):
         rows = plain(premium(width=60)).split("\n")
-        label = next(i for i, r in enumerate(rows) if "▍ python" in r)
-        for r in rows[label:label + 4]:
+        label = next(i for i, r in enumerate(rows) if r.strip() == "python")
+        for r in rows[label - 1:label + 4]:
             assert len(r) == 60, repr(r)
 
     def test_an_unknown_language_still_renders(self):
@@ -104,10 +107,30 @@ class TestBlocks:
         assert "some text" in out and "zzz-not-a-lang" in out
 
     def test_a_fence_without_a_language_is_text(self):
-        assert "▍ text" in plain(premium("```\nplain\n```"))
+        rows = plain(premium("```\nplain\n```")).split("\n")
+        assert set(rows[0]) == {"▄"}
+        assert rows[1].strip() == "plain"
+        assert set(rows[2]) == {"▀"}
 
     def test_a_quote_has_a_bar(self):
         assert any(r.startswith("▎ Цитата") for r in plain(premium()).split("\n"))
+
+    def test_github_callout_renders_with_badge(self):
+        out = plain(premium("> [!WARNING]\n> Осторожно: файл большой"))
+        assert "▲ Внимание" in out
+        assert "Осторожно: файл большой" in out
+
+    def test_wide_table_adapts_into_cards(self):
+        md = (
+            "| Сервис | Регион | Задержка | Аптайм | Примечание |\n"
+            "|--------|--------|----------|--------|------------|\n"
+            "| auth-gateway | eu-central-1 | 12ms | 99.98% | Основной кластер авторизации |\n"
+            "| billing-core | us-east-1 | 24ms | 99.95% | Обработка платежей |"
+        )
+        out = plain(premium(md, width=50))
+        assert "Таблица · 5 колонок × 2 строк" in out
+        assert "auth-gateway" in out
+        assert "Основной кластер авторизации" in out
 
     def test_a_divider_is_a_thin_rule(self):
         rows = plain(premium("above\n\n---\n\nbelow")).split("\n")

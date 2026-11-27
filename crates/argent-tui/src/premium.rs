@@ -215,10 +215,17 @@ pub fn menu_rows(app: &App, width: u16) -> Vec<Line<'static>> {
 
 // ── toolbar ─────────────────────────────────────────────────────────────────
 
-/// The context gauge: `cells` blocks, filled in proportion, coloured by how full
-/// the window is.
+/// The context gauge: thin continuous horizontal bar (`cells` wide, half-cell
+/// precision via `━`/`╸`), coloured by how full the window is.
 pub fn ctx_gauge(p: &Palette, pct: i64, cells: usize) -> Vec<Span<'static>> {
-    let used = ((pct.clamp(0, 100) as f64 / 100.0) * cells as f64).round() as usize;
+    let clamped = pct.clamp(0, 100) as f64 / 100.0;
+    let mut half_cells = (clamped * (cells * 2) as f64).round() as usize;
+    if pct > 0 && half_cells == 0 && cells > 0 {
+        half_cells = 1;
+    }
+    let full = (half_cells / 2).min(cells);
+    let has_half = full < cells && (half_cells % 2 == 1);
+    let empty = cells.saturating_sub(full + usize::from(has_half));
     let color = if pct < 50 {
         p.ok
     } else if pct < 80 {
@@ -226,9 +233,13 @@ pub fn ctx_gauge(p: &Palette, pct: i64, cells: usize) -> Vec<Span<'static>> {
     } else {
         p.danger
     };
+    let mut filled = "━".repeat(full);
+    if has_half {
+        filled.push('╸');
+    }
     vec![
-        Span::styled("▰".repeat(used.min(cells)), Style::default().fg(color).bg(p.surface)),
-        Span::styled("▱".repeat(cells - used.min(cells)), Style::default().fg(p.border).bg(p.surface)),
+        Span::styled(filled, Style::default().fg(color).bg(p.surface)),
+        Span::styled("─".repeat(empty), Style::default().fg(p.border).bg(p.surface)),
     ]
 }
 
@@ -261,10 +272,19 @@ pub fn toolbar(app: &App, width: u16) -> (Line<'static>, Vec<(u16, u16, ClickAct
         Span::styled(format!(" {} ", st.mode), Style::default().fg(p.base).bg(p.accent).add_modifier(Modifier::BOLD)),
         &mut x,
     );
+    if st.orchestrator_enabled {
+        push(&mut spans, Span::styled(" ", muted), &mut x);
+        push(
+            &mut spans,
+            Span::styled(" ORCH ", Style::default().fg(p.base).bg(p.warn).add_modifier(Modifier::BOLD)),
+            &mut x,
+        );
+    }
     push(&mut spans, Span::styled("  ", muted), &mut x);
 
+    let pm = format!("{}:{}", st.provider, st.model);
     let x0 = x;
-    push(&mut spans, Span::styled(format!("{}:{}", st.provider, st.model), text), &mut x);
+    push(&mut spans, Span::styled(pm, text), &mut x);
     targets.push((x0, x, ClickAction::OpenModelPicker));
     gap(&mut spans, &mut x);
 
@@ -277,7 +297,7 @@ pub fn toolbar(app: &App, width: u16) -> (Line<'static>, Vec<(u16, u16, ClickAct
         let lit = !think.eq_ignore_ascii_case("off");
         let style = if lit { Style::default().fg(p.warn).bg(p.surface) } else { muted };
         push(&mut spans, Span::styled(format!("think {think}"), style), &mut x);
-        targets.push((x0, x, ClickAction::CycleThinkingLevel));
+        targets.push((x0, x, ClickAction::OpenThinkingStudio));
     }
 
     gap(&mut spans, &mut x);
@@ -288,7 +308,7 @@ pub fn toolbar(app: &App, width: u16) -> (Line<'static>, Vec<(u16, u16, ClickAct
         let x0 = x;
         let pct = st.ctx_percent.round() as i64;
         push(&mut spans, Span::styled("ctx ", muted), &mut x);
-        for s in ctx_gauge(p, pct, 6) {
+        for s in ctx_gauge(p, pct, 10) {
             push(&mut spans, s, &mut x);
         }
         push(&mut spans, Span::styled(format!(" {pct}%"), text), &mut x);
@@ -343,8 +363,11 @@ pub fn toolbar(app: &App, width: u16) -> (Line<'static>, Vec<(u16, u16, ClickAct
         Style::default().fg(p.muted).bg(p.surface).add_modifier(Modifier::DIM),
     ));
 
+    let panel_lbl = if app.side_panel_open { " ◧ " } else { " ◨ " };
+    let panel_w = UnicodeWidthStr::width(panel_lbl);
     let right_w: usize = right.iter().map(|(s, _)| UnicodeWidthStr::width(s.as_str())).sum::<usize>()
-        + right.len().saturating_sub(1) * 2;
+        + right.len().saturating_sub(1) * 2
+        + panel_w;
     let w = width as usize;
     let used = x as usize;
     // `/help` is last; the spend hover covers every money chip before it, so
@@ -377,6 +400,14 @@ pub fn toolbar(app: &App, width: u16) -> (Line<'static>, Vec<(u16, u16, ClickAct
         }
         push(&mut spans, Span::styled(text, style), &mut x);
     }
+    let px0 = x;
+    let p_style = if app.side_panel_open {
+        Style::default().fg(p.accent).bg(p.surface)
+    } else {
+        Style::default().fg(p.muted).bg(p.surface)
+    };
+    push(&mut spans, Span::styled(panel_lbl, p_style), &mut x);
+    targets.push((px0, x, ClickAction::ToggleSidePanel));
 
     let line = panel_row(Line::from(spans), w, p.surface);
     targets.retain(|(a, _, _)| *a < width);

@@ -41,6 +41,7 @@ TEXT = "#e6edf3"
 MUTED = "#8b949e"
 BORDER = "#30363d"
 SURFACE = "#161b22"
+CODE_BG = "#242c38"
 CHIP = "#1c2128"
 CODE = "#79c0ff"
 
@@ -95,14 +96,43 @@ class _Heading(Heading):
             yield Text.assemble(("  ", ""), body)
 
 
+_CALLOUTS = {
+    "[!NOTE]": (ACCENT, "ℹ Примечание"),
+    "[!TIP]": ("#3fb950", "✦ Совет"),
+    "[!IMPORTANT]": ("#a371f7", "◈ Важно"),
+    "[!WARNING]": ("#d29922", "▲ Внимание"),
+    "[!CAUTION]": ("#f85149", "✖ Критично"),
+}
+
+
 class _Quote(BlockQuote):
-    """A quote: an accent bar down the left, the text muted and italic."""
+    """A quote or GitHub-style callout: an accent bar down the left, muted/coloured text."""
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         render_options = options.update(width=options.max_width - 3)
         lines = console.render_lines(self.elements, render_options, style=self.style)
-        bar = Segment("▎ ", Style(color=ACCENT))
+        first_text = "".join(seg.text for seg in lines[0]).strip() if lines else ""
+        callout = next(
+            ((tag, color, title) for tag, (color, title) in _CALLOUTS.items() if first_text.startswith(tag)),
+            None,
+        )
         new_line = Segment("\n")
+        if callout is not None:
+            tag, color, title = callout
+            bar = Segment("▎ ", Style(color=color))
+            yield bar
+            yield Segment(title, Style(color=color, bold=True))
+            rest = first_text[len(tag):].strip()
+            if rest:
+                yield Segment(f"  {rest}", Style(color=TEXT))
+            yield new_line
+            for line in lines[1:]:
+                yield bar
+                yield from [Segment(seg.text, Style(color=TEXT)) for seg in line]
+                yield new_line
+            return
+
+        bar = Segment("▎ ", Style(color=ACCENT))
         for line in lines:
             yield bar
             yield from line
@@ -118,13 +148,22 @@ class _Rule(HorizontalRule):
 
 
 class _Table(TableElement):
-    """A table with rounded corners; the header takes the accent.
-
-    A column of numbers is flush right whether the source said so with `--:` or not:
-    a price list read as centred prose is harder to compare than to read.
-    """
+    """A table with rounded corners; adapts wide tables into readable record cards."""
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        rows = [[element.content for element in row.cells] for row in (self.body.rows if self.body else [])]
+        headings: List[Text] = []
+        if self.header is not None and self.header.row is not None:
+            for column in self.header.row.cells:
+                heading = column.content.copy()
+                heading.stylize("markdown.table.header")
+                headings.append(heading)
+
+        cols_n = max(len(headings), max((len(r) for r in rows), default=0))
+        if cols_n > 2 and _table_natural_width(headings, rows, cols_n) > options.max_width:
+            yield from _render_wide_table_cards(headings, rows, options.max_width)
+            return
+
         table = Table(
             box=box.ROUNDED,
             pad_edge=False,
@@ -132,19 +171,65 @@ class _Table(TableElement):
             show_edge=True,
             collapse_padding=False,
         )
-        rows = [[element.content for element in row.cells] for row in (self.body.rows if self.body else [])]
-        headings: List[object] = []
-        if self.header is not None and self.header.row is not None:
-            for column in self.header.row.cells:
-                heading = column.content.copy()
-                heading.stylize("markdown.table.header")
-                headings.append(heading)
         for i, heading in enumerate(headings):
             table.add_column(heading, justify="right" if _numeric_column(rows, i) else "left")
-        if self.body is not None:
-            for row in self.body.rows:
-                table.add_row(*[element.content for element in row.cells])
+        for row in rows:
+            table.add_row(*row)
         yield table
+
+
+def _table_natural_width(headings: List[Text], rows: List[List[Text]], cols_n: int) -> int:
+    widths = [0] * cols_n
+    for i, h in enumerate(headings):
+        widths[i] = max(widths[i], h.cell_len)
+    for row in rows:
+        for i, cell in enumerate(row):
+            if i < cols_n:
+                widths[i] = max(widths[i], cell.cell_len)
+    return sum(widths) + 3 * cols_n + 1
+
+
+def _render_wide_table_cards(
+    headings: List[Text],
+    rows: List[List[Text]],
+    width: int,
+) -> RenderResult:
+    """Render a wide table as readable key-value cards instead of squashed 3-char columns."""
+    yield Text("▄" * width, style=SURFACE)
+    head = Text.assemble(
+        (" ▍", f"bold {ACCENT}"),
+        (f" Таблица · {len(headings)} колонок × {len(rows)} строк", f"bold {MUTED}"),
+    )
+    head.pad_right(max(0, width - head.cell_len))
+    head.stylize(f"on {SURFACE}")
+    yield head
+
+    for idx, row in enumerate(rows):
+        if idx > 0:
+            sep = Text("   " + "─" * max(4, width - 6), style=BORDER)
+            sep.pad_right(max(0, width - sep.cell_len))
+            sep.stylize(f"on {SURFACE}")
+            yield sep
+        if row:
+            first_label = headings[0].plain.strip() if headings else ""
+            title_val = row[0].plain.strip()
+            line = Text.assemble(
+                (" ▎ ", f"bold {ACCENT}"),
+                (f"{first_label}: " if first_label else "", f"{MUTED}"),
+                (title_val, f"bold {TEXT}"),
+            )
+            line.pad_right(max(0, width - line.cell_len))
+            line.stylize(f"on {SURFACE}")
+            yield line
+        for col_i in range(1, len(row)):
+            col_name = headings[col_i].plain.strip() if col_i < len(headings) else f"#{col_i + 1}"
+            val = row[col_i].plain.strip()
+            entry = Text.assemble(("   ", ""), (f"{col_name}: ", MUTED), (val, TEXT))
+            entry.pad_right(max(0, width - entry.cell_len))
+            entry.stylize(f"on {SURFACE}")
+            yield entry
+
+    yield Text("▀" * width, style=SURFACE)
 
 
 def _numeric_column(rows: List[List[object]], index: int) -> bool:
@@ -181,7 +266,7 @@ class PremiumMarkdown(Markdown):
 
 
 class CodeCard:
-    """A fenced block as a card: the language, then the highlighted code on a panel."""
+    """A fenced block as a tinted card with soft half-cell edges and no side borders."""
 
     def __init__(self, lang: str, code: str):
         self.lang = lang or "text"
@@ -189,20 +274,22 @@ class CodeCard:
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         width = options.max_width
-        label = Text.assemble((" ▍", f"bold {ACCENT}"), (f" {self.lang}", f"bold {MUTED}"))
-        label.pad_right(max(0, width - label.cell_len))
-        label.stylize(f"on {SURFACE}")
-        yield label
+        yield Text("▄" * width, style=CODE_BG)
+        if self.lang and self.lang != "text":
+            label = Text(f"  {self.lang}", style=f"bold {MUTED}")
+            label.pad_right(max(0, width - label.cell_len))
+            label.stylize(f"on {CODE_BG}")
+            yield label
         yield Syntax(
-            self.code,
+            self.code.expandtabs(4),
             self.lang,
             theme=ui.s["syntax_theme"],
             line_numbers=False,
             word_wrap=True,
-            background_color=SURFACE,
+            background_color=CODE_BG,
             padding=(0, 2),
         )
-        yield Text(" " * width, style=f"on {SURFACE}")
+        yield Text("▀" * width, style=CODE_BG)
 
 
 # The language is the first word of the info string: ``c++``, ``c#`` and ``objective-c``

@@ -191,7 +191,19 @@ def _mcp() -> Row:
 
 
 def _browser() -> Row:
-    from argent.browser_detect import bundled_chromium_status
+    from argent.browser_detect import bundled_chromium_status, find_obscura
+    from argent.config import get_browser_engine, get_browser_mode
+    mode = get_browser_mode()
+    engine = get_browser_engine()
+    if mode == "isolated" and engine == "obscura":
+        obscura = find_obscura()
+        if obscura:
+            return ("Браузер", OK, f"Obscura ({obscura.exe_path})")
+        st = bundled_chromium_status()
+        if st["known"] and st["missing"]:
+            return ("Браузер", WARN,
+                    f"Obscura не найден и нет {', '.join(st['missing'])} — /browser obscura <путь> или playwright install chromium")
+        return ("Браузер", WARN, "Obscura не найден (резервный Playwright Chromium)")
     st = bundled_chromium_status()
     if st["known"] and st["missing"]:
         return ("Браузер Playwright", WARN,

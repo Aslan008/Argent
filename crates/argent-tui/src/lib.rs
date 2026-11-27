@@ -222,12 +222,11 @@ fn paste_clipboard(app: &mut App, clipboard: &mut Option<arboard::Clipboard>, br
             // The bridge answers with the size on success, with the reason on
             // failure; either way the user must see it, or a paste looks ignored.
             if let Some(reply) = reply {
-                let note = if reply.contains('×') {
-                    format!("Скриншот прикреплён к следующему сообщению: {reply}")
-                } else {
-                    format!("Не удалось вставить изображение: {reply}")
-                };
-                app.messages.push(MessageItem::Notice(note));
+                if !reply.contains('×') {
+                    app.messages.push(MessageItem::Notice(format!(
+                        "Не удалось вставить изображение: {reply}"
+                    )));
+                }
                 // The strip above the prompt draws what the bridge holds, so the
                 // list is read now instead of at the next 2-second poll.
                 pull_state(app, bridge);
@@ -674,11 +673,15 @@ fn run_tui(py: Python, bridge: PyObject) -> PyResult<()> {
                 }
             }
 
-            // Draw only when something changed, or to advance a spinner while a
-            // turn runs. An idle TUI therefore does no work at all.
-            if app.dirty.get() || (app.is_busy && last_draw.elapsed() >= Duration::from_millis(80)) {
+            // Draw only when something changed, or to advance a spinner/timer while
+            // a turn runs or an active todo step is ticking.
+            let has_active_todo = app.status.todos.iter().any(|t| t.is_active() && t.since.is_some());
+            let tick_due = (app.is_busy && last_draw.elapsed() >= Duration::from_millis(160))
+                || (has_active_todo && last_draw.elapsed() >= Duration::from_millis(250));
+            if app.dirty.get() || tick_due {
                 app.dirty.set(false);
                 last_draw = std::time::Instant::now();
+                let _ = guard.terminal.hide_cursor();
                 if let Err(e) = guard.terminal.draw(|f| ui::draw_ui(f, &app)) {
                     return Err(e.to_string());
                 }
@@ -803,6 +806,66 @@ fn run_tui(py: Python, bridge: PyObject) -> PyResult<()> {
                         MouseEventKind::Down(MouseButton::Left) => {
                             if let Some(action) = app.get_clicked_action(mouse.column, mouse.row) {
                                 match action {
+                                    ClickAction::OpenThinkingStudio => {
+                                        let res: PyResult<String> = Python::with_gil(|py| {
+                                            bridge
+                                                .call_method0(py, "get_thinking_studio_state")?
+                                                .extract(py)
+                                        });
+                                        match res.and_then(|raw| {
+                                            app::ThinkingStudioData::from_json(&raw).map_err(|e| {
+                                                pyo3::exceptions::PyValueError::new_err(e)
+                                            })
+                                        }) {
+                                            Ok(ts) => {
+                                                app.active_thinking_studio = Some(ts);
+                                            }
+                                            Err(e) => {
+                                                app.messages.push(MessageItem::Error {
+                                                    text: format!("Не удалось открыть настройки Thinking: {e}"),
+                                                    hint: None,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    ClickAction::ThinkingField(f_idx) => {
+                                        if let Some(ref mut ts) = app.active_thinking_studio {
+                                            if ts.field_idx == f_idx {
+                                                ts.cycle_field(1);
+                                            } else {
+                                                ts.field_idx = f_idx.min(5);
+                                            }
+                                        }
+                                    }
+                                    ClickAction::ThinkingSave => {
+                                        if let Some(ts) = app.active_thinking_studio.take() {
+                                            let payload = ts.to_apply_json();
+                                            let res = Python::with_gil(|py| -> PyResult<()> {
+                                                let _ = bridge.call_method1(py, "apply_thinking_studio", (payload,))?;
+                                                Ok(())
+                                            });
+                                            match res {
+                                                Ok(()) => {
+                                                    pull_state(&mut app, &bridge);
+                                                    app.messages.push(MessageItem::Notice(format!(
+                                                        "Thinking обновлён: mode={}, effort={}, rethink={}",
+                                                        ts.thinking_mode,
+                                                        ts.reasoning_effort,
+                                                        if ts.thinking_rethink { "ON" } else { "OFF" }
+                                                    )));
+                                                }
+                                                Err(e) => {
+                                                    app.messages.push(MessageItem::Error {
+                                                        text: format!("Не удалось сохранить Thinking: {e}"),
+                                                        hint: None,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ClickAction::ThinkingCancel => {
+                                        app.active_thinking_studio = None;
+                                    }
                                     ClickAction::CycleThinkingLevel => {
                                         if let Some(next) = app.next_thinking_level() {
                                             Python::with_gil(|py| {
@@ -827,11 +890,26 @@ fn run_tui(py: Python, bridge: PyObject) -> PyResult<()> {
                                                 "Дождитесь завершения хода перед выбором модели".to_string(),
                                             ));
                                         } else {
-                                            app.is_command_in_flight = true;
-                                            app.is_busy = true;
-                                            Python::with_gil(|py| {
-                                                let _ = bridge.call_method1(py, "start_turn", ("/model".to_string(),));
+                                            let res: PyResult<String> = Python::with_gil(|py| {
+                                                bridge
+                                                    .call_method0(py, "get_model_studio_state")?
+                                                    .extract(py)
                                             });
+                                            match res.and_then(|raw| {
+                                                app::ModelStudioData::from_json(&raw).map_err(|e| {
+                                                    pyo3::exceptions::PyValueError::new_err(e)
+                                                })
+                                            }) {
+                                                Ok(studio) => {
+                                                    app.active_model_studio = Some(studio);
+                                                }
+                                                Err(e) => {
+                                                    app.messages.push(MessageItem::Error {
+                                                        text: format!("Не удалось открыть студию моделей: {e}"),
+                                                        hint: None,
+                                                    });
+                                                }
+                                            }
                                         }
                                     }
                                     ClickAction::OpenProviderPicker => {
@@ -864,6 +942,10 @@ fn run_tui(py: Python, bridge: PyObject) -> PyResult<()> {
                                     }
                                     ClickAction::ToggleThinking(idx) => {
                                         app.toggle_block_by_idx(idx);
+                                    }
+                                    ClickAction::ToggleLiveThought => {
+                                        app.live_thought_folded = !app.live_thought_folded;
+                                        app.dirty.set(true);
                                     }
                                     // The turn summary is an accordion: one row of numbers,
                                     // the REPL's full breakdown on demand.
@@ -1203,7 +1285,8 @@ fn run_tui(py: Python, bridge: PyObject) -> PyResult<()> {
                                             )));
                                         }
                                     }
-                                    // A picture attached to the next message.
+                                    // A picture attached to the next message: open the full-resolution
+                                    // file directly in the system viewer instead of a blurry half-block grid.
                                     ClickAction::ShowAttachment(idx) => {
                                         let raw = Python::with_gil(|py| {
                                             bridge
@@ -1212,7 +1295,23 @@ fn run_tui(py: Python, bridge: PyObject) -> PyResult<()> {
                                                 .and_then(|v| v.extract::<String>(py).ok())
                                         });
                                         if let Some(p) = raw.as_deref().and_then(crate::app::parse_image_preview) {
-                                            app.image_view = Some(p);
+                                            if !p.path.is_empty() {
+                                                let answer = Python::with_gil(|py| {
+                                                    bridge
+                                                        .call_method1(py, "open_image", (p.path.clone(),))
+                                                        .ok()
+                                                        .and_then(|v| v.extract::<String>(py).ok())
+                                                });
+                                                match answer.as_deref() {
+                                                    Some("") => {}
+                                                    Some(msg) if !msg.is_empty() => {
+                                                        app.messages.push(MessageItem::Notice(msg.to_string()));
+                                                    }
+                                                    _ => app.image_view = Some(p),
+                                                }
+                                            } else {
+                                                app.image_view = Some(p);
+                                            }
                                         }
                                     }
                                     ClickAction::DropAttachment(idx) => {
@@ -1220,10 +1319,322 @@ fn run_tui(py: Python, bridge: PyObject) -> PyResult<()> {
                                             let _ = bridge.call_method1(py, "drop_pending_image", (idx,));
                                         });
                                         app.attachments.clear();
-                                        app.messages.push(MessageItem::Notice(
-                                            "Вложение убрано из сообщения".to_string(),
-                                        ));
                                         pull_state(&mut app, &bridge);
+                                    }
+                                    ClickAction::StudioSlot(idx) => {
+                                        if let Some(ref mut studio) = app.active_model_studio {
+                                            studio.select_slot(idx);
+                                        }
+                                    }
+                                    ClickAction::StudioField(f_idx) => {
+                                        let mut fetch_prov: Option<String> = None;
+                                        if let Some(ref mut studio) = app.active_model_studio {
+                                            if studio.field_idx == f_idx {
+                                                fetch_prov = studio.cycle_field(1);
+                                            } else {
+                                                studio.field_idx = f_idx.min(studio.max_field());
+                                            }
+                                        }
+                                        if let Some(prov) = fetch_prov {
+                                            let fetched: PyResult<String> = Python::with_gil(|py| {
+                                                bridge
+                                                    .call_method1(py, "fetch_provider_models", (&prov,))?
+                                                    .extract(py)
+                                            });
+                                            if let (Ok(raw), Some(ref mut studio)) = (fetched, app.active_model_studio.as_mut()) {
+                                                if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
+                                                    studio.models_cache.insert(prov, list);
+                                                    studio.sync_model_cursor();
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ClickAction::StudioModel(m_idx) => {
+                                        if let Some(ref mut studio) = app.active_model_studio {
+                                            let list = studio.available_models();
+                                            if let Some(picked) = list.get(m_idx) {
+                                                studio.model_idx = m_idx;
+                                                studio.slots[studio.slot_idx].model = if picked == "<inherit>" {
+                                                    String::new()
+                                                } else {
+                                                    picked.clone()
+                                                };
+                                            }
+                                        }
+                                    }
+                                    ClickAction::StudioSave => {
+                                        if let Some(studio) = app.active_model_studio.take() {
+                                            let payload = studio.to_apply_json();
+                                            let apply_res = Python::with_gil(|py| -> PyResult<()> {
+                                                let _ = bridge.call_method1(py, "apply_model_studio", (payload,))?;
+                                                Ok(())
+                                            });
+                                            match apply_res {
+                                                Ok(()) => {
+                                                    pull_state(&mut app, &bridge);
+                                                    app.messages.push(MessageItem::Notice(format!(
+                                                        "Модель обновлена: {}:{} · Оркестратор: {}",
+                                                        studio.slots[0].provider,
+                                                        studio.slots[0].model,
+                                                        if studio.orchestrator_enabled { "ВКЛ" } else { "ВЫКЛ" }
+                                                    )));
+                                                }
+                                                Err(e) => {
+                                                    app.messages.push(MessageItem::Error {
+                                                        text: format!("Не удалось применить настройки моделей: {e}"),
+                                                        hint: None,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ClickAction::StudioCancel => {
+                                        app.active_model_studio = None;
+                                    }
+                                    ClickAction::ToggleSidePanel => {
+                                        app.side_panel_open = !app.side_panel_open;
+                                    }
+                                    ClickAction::SidePanelTab(tab) => {
+                                        app.side_panel_tab = tab % 5;
+                                        if app.side_panel_tab == 2 {
+                                            let raw = Python::with_gil(|py| {
+                                                bridge
+                                                    .call_method0(py, "get_workspace_changes")
+                                                    .ok()
+                                                    .and_then(|v| v.extract::<String>(py).ok())
+                                            });
+                                            if let Some(raw) = raw {
+                                                if let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
+                                                    app.side_changes = items
+                                                        .into_iter()
+                                                        .filter_map(|v| {
+                                                            let st = v.get("status")?.as_str()?.to_string();
+                                                            let p = v.get("path")?.as_str()?.to_string();
+                                                            Some((st, p))
+                                                        })
+                                                        .collect();
+                                                }
+                                            }
+                                        } else if app.side_panel_tab == 3 {
+                                            let raw = Python::with_gil(|py| {
+                                                bridge
+                                                    .call_method0(py, "get_extensions_state")
+                                                    .ok()
+                                                    .and_then(|v| v.extract::<String>(py).ok())
+                                            });
+                                            if let Some(raw) = raw {
+                                                if let Ok(ext) = serde_json::from_str::<app::ExtensionsState>(&raw) {
+                                                    app.side_extensions = ext;
+                                                }
+                                            }
+                                        } else if app.side_panel_tab == 4 {
+                                            let raw = Python::with_gil(|py| {
+                                                bridge
+                                                    .call_method0(py, "get_sessions_state")
+                                                    .ok()
+                                                    .and_then(|v| v.extract::<String>(py).ok())
+                                            });
+                                            if let Some(raw) = raw {
+                                                if let Ok(st) = serde_json::from_str::<app::SideSessionsState>(&raw) {
+                                                    app.side_sessions = st;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ClickAction::SideInspectSubagent(id) => {
+                                        app.side_panel_inline = true;
+                                        app.bg_view = None;
+                                        app.open_sub_view(id);
+                                        let raw = Python::with_gil(|py| {
+                                            bridge
+                                                .call_method1(py, "subagent_detail", (id,))
+                                                .ok()
+                                                .and_then(|v| v.extract::<String>(py).ok())
+                                        });
+                                        if let Some(raw) = raw {
+                                            app.apply_sub_view(&raw);
+                                        }
+                                    }
+                                    ClickAction::SideInspectBg(pid) => {
+                                        app.side_panel_inline = true;
+                                        app.sub_view = None;
+                                        app.open_bg_view(&pid);
+                                    }
+                                    ClickAction::SideCloseInspect => {
+                                        app.side_panel_inline = false;
+                                        app.sub_view = None;
+                                        app.bg_view = None;
+                                    }
+                                    ClickAction::SideExpandInspect => {
+                                        app.side_panel_inline = false;
+                                    }
+                                    ClickAction::SideRefreshDiff => {
+                                        let raw = Python::with_gil(|py| {
+                                            bridge
+                                                .call_method0(py, "get_workspace_changes")
+                                                .ok()
+                                                .and_then(|v| v.extract::<String>(py).ok())
+                                        });
+                                        if let Some(raw) = raw {
+                                            if let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
+                                                app.side_changes = items
+                                                    .into_iter()
+                                                    .filter_map(|v| {
+                                                        let st = v.get("status")?.as_str()?.to_string();
+                                                        let p = v.get("path")?.as_str()?.to_string();
+                                                        Some((st, p))
+                                                    })
+                                                    .collect();
+                                            }
+                                        }
+                                    }
+                                    ClickAction::SideSelectDiff(idx) => {
+                                        if let Some((_, path)) = app.side_changes.get(idx).cloned() {
+                                            app.side_diff_file = path.clone();
+                                            app.side_diff_scroll = 0;
+                                            let diff_txt = Python::with_gil(|py| {
+                                                bridge
+                                                    .call_method1(py, "get_file_diff", (path,))
+                                                    .ok()
+                                                    .and_then(|v| v.extract::<String>(py).ok())
+                                            })
+                                            .unwrap_or_default();
+                                            app.side_diff_lines = diff_txt.lines().map(ToString::to_string).collect();
+                                        }
+                                    }
+                                    ClickAction::SideDiffScroll(delta) => {
+                                        if delta < 0 {
+                                            app.side_diff_scroll = app.side_diff_scroll.saturating_sub((-delta) as usize);
+                                        } else {
+                                            let max_s = app.side_diff_lines.len().saturating_sub(1);
+                                            app.side_diff_scroll = (app.side_diff_scroll + delta as usize).min(max_s);
+                                        }
+                                    }
+                                    ClickAction::SideExtSubtab(sub) => {
+                                        app.side_ext_subtab = sub % 3;
+                                        app.side_ext_scroll = 0;
+                                        app.pending_ext_delete = None;
+                                    }
+                                    ClickAction::SideExtRefresh => {
+                                        let raw = Python::with_gil(|py| {
+                                            bridge
+                                                .call_method0(py, "get_extensions_state")
+                                                .ok()
+                                                .and_then(|v| v.extract::<String>(py).ok())
+                                        });
+                                        if let Some(raw) = raw {
+                                            if let Ok(ext) = serde_json::from_str::<app::ExtensionsState>(&raw) {
+                                                app.side_extensions = ext;
+                                            }
+                                        }
+                                    }
+                                    ClickAction::SideExtToggle(kind, name) => {
+                                        let raw = Python::with_gil(|py| {
+                                            bridge
+                                                .call_method1(py, "toggle_extension", (kind, name))
+                                                .ok()
+                                                .and_then(|v| v.extract::<String>(py).ok())
+                                        });
+                                        if let Some(raw) = raw {
+                                            if let Ok(ext) = serde_json::from_str::<app::ExtensionsState>(&raw) {
+                                                app.side_extensions = ext;
+                                            }
+                                        }
+                                    }
+                                    ClickAction::SideExtAskDelete(kind, name) => {
+                                        app.pending_ext_delete = Some((kind, name));
+                                    }
+                                    ClickAction::SideExtCancelDelete => {
+                                        app.pending_ext_delete = None;
+                                    }
+                                    ClickAction::SideExtConfirmDelete => {
+                                        if let Some((kind, name)) = app.pending_ext_delete.take() {
+                                            let raw = Python::with_gil(|py| {
+                                                bridge
+                                                    .call_method1(py, "delete_extension", (&kind, &name))
+                                                    .ok()
+                                                    .and_then(|v| v.extract::<String>(py).ok())
+                                            });
+                                            if let Some(raw) = raw {
+                                                if let Ok(ext) = serde_json::from_str::<app::ExtensionsState>(&raw) {
+                                                    app.side_extensions = ext;
+                                                }
+                                            }
+                                            app.messages.push(MessageItem::Notice(format!(
+                                                "Удалено ({kind}): {name}"
+                                            )));
+                                        }
+                                    }
+                                    ClickAction::SideSessionsRefresh => {
+                                        let raw = Python::with_gil(|py| {
+                                            bridge
+                                                .call_method0(py, "get_sessions_state")
+                                                .ok()
+                                                .and_then(|v| v.extract::<String>(py).ok())
+                                        });
+                                        if let Some(raw) = raw {
+                                            if let Ok(st) = serde_json::from_str::<app::SideSessionsState>(&raw) {
+                                                app.side_sessions = st;
+                                            }
+                                        }
+                                    }
+                                    ClickAction::SideSessionsToggleHere => {
+                                        app.side_sessions_here_open = !app.side_sessions_here_open;
+                                    }
+                                    ClickAction::SideSessionsToggleOther => {
+                                        app.side_sessions_other_open = !app.side_sessions_other_open;
+                                    }
+                                    ClickAction::SideSessionAskSwitch(is_other, idx) => {
+                                        let entry = if is_other {
+                                            app.side_sessions.other.get(idx).cloned()
+                                        } else {
+                                            app.side_sessions.here.get(idx).cloned()
+                                        };
+                                        if let Some(e) = entry {
+                                            app.pending_session_switch = Some((is_other, e));
+                                        }
+                                    }
+                                    ClickAction::SideSessionCancelSwitch => {
+                                        app.pending_session_switch = None;
+                                    }
+                                    ClickAction::SideSessionConfirmSwitch(change_dir) => {
+                                        if let Some((_, entry)) = app.pending_session_switch.take() {
+                                            if app.is_busy {
+                                                app.messages.push(MessageItem::Notice(
+                                                    "Дождитесь завершения хода перед сменой сессии".to_string(),
+                                                ));
+                                            } else {
+                                                let res = Python::with_gil(|py| {
+                                                    bridge
+                                                        .call_method1(py, "switch_session", (&entry.id, change_dir))
+                                                        .ok()
+                                                        .and_then(|v| v.extract::<String>(py).ok())
+                                                });
+                                                if let Some(raw) = res {
+                                                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                                                        if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                                            pull_state(&mut app, &bridge);
+                                                            let raw_s = Python::with_gil(|py| {
+                                                                bridge
+                                                                    .call_method0(py, "get_sessions_state")
+                                                                    .ok()
+                                                                    .and_then(|v| v.extract::<String>(py).ok())
+                                                            });
+                                                            if let Some(rs) = raw_s {
+                                                                if let Ok(st) = serde_json::from_str::<app::SideSessionsState>(&rs) {
+                                                                    app.side_sessions = st;
+                                                                }
+                                                            }
+                                                        } else if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
+                                                            app.messages.push(MessageItem::Error {
+                                                                text: err.to_string(),
+                                                                hint: None,
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                     ClickAction::ToggleMouseCapture => {
                                         match guard.toggle_mouse_capture() {
@@ -1316,7 +1727,15 @@ Event::FocusLost => {
                                 && app.active_approval.is_none()
                                 && app.active_select.is_none() =>
                         {
-                            app.insert_str(&text);
+                            if text.is_empty() {
+                                paste_clipboard(&mut app, &mut clipboard, &bridge);
+                            } else {
+                                if text.is_empty() {
+                                paste_clipboard(&mut app, &mut clipboard, &bridge);
+                            } else {
+                                app.insert_str(&text);
+                            }
+                            }
                         }
 
                     // Keyboard events. The legacy CLI compared window handles to
@@ -1429,12 +1848,10 @@ Event::FocusLost => {
                                         .ok()
                                         .and_then(|v| v.extract::<String>(py).ok())
                                 });
-                                match answer.as_deref() {
-                                    Some("") => app.messages.push(MessageItem::Notice(
-                                        "Изображение открыто в системном просмотрщике".to_string(),
-                                    )),
-                                    Some(msg) if !msg.is_empty() => app.messages.push(MessageItem::Notice(msg.to_string())),
-                                    _ => {}
+                                if let Some(msg) = answer.as_deref() {
+                                    if !msg.is_empty() {
+                                        app.messages.push(MessageItem::Notice(msg.to_string()));
+                                    }
                                 }
                             }
                             continue;
@@ -1466,7 +1883,11 @@ Event::FocusLost => {
                             }
                             if is_paste_burst(&burst) {
                                 let text: String = burst.iter().filter_map(paste_char).collect();
+                                if text.is_empty() {
+                                paste_clipboard(&mut app, &mut clipboard, &bridge);
+                            } else {
                                 app.insert_str(&text);
+                            }
                                 if let Some(other) = after {
                                     backlog.push_back(other);
                                 }
@@ -1509,6 +1930,179 @@ Event::FocusLost => {
                                 app.mouse_sel = None;
                                 app.selecting = false;
                             }
+                        }
+
+                        // 0b. Thinking Studio modal interception
+                        if app.active_thinking_studio.is_some() {
+                            let mut save_and_close = false;
+                            if let Some(ref mut ts) = app.active_thinking_studio {
+                                match key.code {
+                                    KeyCode::Esc => {
+                                        app.active_thinking_studio = None;
+                                    }
+                                    KeyCode::Char('c') | KeyCode::Char('с') | KeyCode::Char('С')
+                                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                    {
+                                        app.active_thinking_studio = None;
+                                    }
+                                    KeyCode::Char('s')
+                                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                    {
+                                        save_and_close = true;
+                                    }
+                                    KeyCode::Up => ts.move_field(-1),
+                                    KeyCode::Down => ts.move_field(1),
+                                    KeyCode::Left => ts.cycle_field(-1),
+                                    KeyCode::Right | KeyCode::Char(' ') => ts.cycle_field(1),
+                                    KeyCode::Enter => save_and_close = true,
+                                    _ => {}
+                                }
+                            }
+                            if save_and_close {
+                                if let Some(ts) = app.active_thinking_studio.take() {
+                                    let payload = ts.to_apply_json();
+                                    let res = Python::with_gil(|py| -> PyResult<()> {
+                                        let _ = bridge.call_method1(py, "apply_thinking_studio", (payload,))?;
+                                        Ok(())
+                                    });
+                                    match res {
+                                        Ok(()) => {
+                                            pull_state(&mut app, &bridge);
+                                            app.messages.push(MessageItem::Notice(format!(
+                                                "Thinking обновлён: mode={}, effort={}, rethink={}",
+                                                ts.thinking_mode,
+                                                ts.reasoning_effort,
+                                                if ts.thinking_rethink { "ON" } else { "OFF" }
+                                            )));
+                                        }
+                                        Err(e) => {
+                                            app.messages.push(MessageItem::Error {
+                                                text: format!("Не удалось сохранить Thinking: {e}"),
+                                                hint: None,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+
+                        // 0a. Model & Orchestrator Studio modal interception
+                        if app.active_model_studio.is_some() {
+                            let mut save_and_close = false;
+                            let mut fetch_prov: Option<String> = None;
+                            if let Some(ref mut studio) = app.active_model_studio {
+                                match key.code {
+                                    KeyCode::Esc => {
+                                        app.active_model_studio = None;
+                                    }
+                                    KeyCode::Char('c') | KeyCode::Char('с') | KeyCode::Char('С')
+                                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                    {
+                                        app.active_model_studio = None;
+                                    }
+                                    KeyCode::Char('s')
+                                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                    {
+                                        save_and_close = true;
+                                    }
+                                    KeyCode::Char('o')
+                                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                    {
+                                        studio.orchestrator_enabled = !studio.orchestrator_enabled;
+                                        studio.status_note = if studio.orchestrator_enabled {
+                                            "Режим оркестратора: ВКЛ".to_string()
+                                        } else {
+                                            "Режим оркестратора: ВЫКЛ".to_string()
+                                        };
+                                    }
+                                    KeyCode::F(2) => {
+                                        studio.apply_inherit_all_preset();
+                                    }
+                                    KeyCode::Tab => studio.next_slot(),
+                                    KeyCode::BackTab => studio.prev_slot(),
+                                    KeyCode::Up => studio.move_field(-1),
+                                    KeyCode::Down => studio.move_field(1),
+                                    KeyCode::Left => {
+                                        fetch_prov = studio.cycle_field(-1);
+                                    }
+                                    KeyCode::Right => {
+                                        fetch_prov = studio.cycle_field(1);
+                                    }
+                                    KeyCode::Char(' ') if studio.field_idx != 1 => {
+                                        fetch_prov = studio.cycle_field(1);
+                                    }
+                                    KeyCode::Enter => {
+                                        save_and_close = true;
+                                    }
+                                    KeyCode::Backspace if studio.field_idx == 1 => {
+                                        studio.model_filter.pop();
+                                        studio.sync_model_cursor();
+                                    }
+                                    KeyCode::Char(c)
+                                        if studio.field_idx == 1
+                                            && !key.modifiers.contains(KeyModifiers::CONTROL)
+                                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                                    {
+                                        studio.model_filter.push(c);
+                                        studio.sync_model_cursor();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if let Some(prov) = fetch_prov {
+                                let fetched: PyResult<String> = Python::with_gil(|py| {
+                                    bridge
+                                        .call_method1(py, "fetch_provider_models", (&prov,))?
+                                        .extract(py)
+                                });
+                                if let (Ok(raw), Some(ref mut studio)) = (fetched, app.active_model_studio.as_mut()) {
+                                    if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
+                                        studio.models_cache.insert(prov, list);
+                                        studio.sync_model_cursor();
+                                    }
+                                }
+                            }
+                            if save_and_close {
+                                if let Some(studio) = app.active_model_studio.take() {
+                                    let payload = studio.to_apply_json();
+                                    let apply_res = Python::with_gil(|py| -> PyResult<()> {
+                                        let _ = bridge.call_method1(py, "apply_model_studio", (payload,))?;
+                                        Ok(())
+                                    });
+                                    match apply_res {
+                                        Ok(()) => {
+                                            if let Ok(st_dict) = Python::with_gil(|py| -> PyResult<std::collections::HashMap<String, String>> {
+                                                let st_obj = bridge.call_method0(py, "get_state")?;
+                                                let mut map = std::collections::HashMap::new();
+                                                if let Ok(d) = st_obj.downcast_bound::<pyo3::types::PyDict>(py) {
+                                                    for (k, v) in d.iter() {
+                                                        if let (Ok(ks), Ok(vs)) = (k.extract::<String>(), v.str()) {
+                                                            map.insert(ks, vs.to_string());
+                                                        }
+                                                    }
+                                                }
+                                                Ok(map)
+                                            }) {
+                                                app.update_status(st_dict);
+                                            }
+                                            app.messages.push(MessageItem::Notice(format!(
+                                                "Модель обновлена: {}:{} · Оркестратор: {}",
+                                                studio.slots[0].provider,
+                                                studio.slots[0].model,
+                                                if studio.orchestrator_enabled { "ВКЛ" } else { "ВЫКЛ" }
+                                            )));
+                                        }
+                                        Err(e) => {
+                                            app.messages.push(MessageItem::Error {
+                                                text: format!("Не удалось применить настройки моделей: {e}"),
+                                                hint: None,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
                         }
 
                         // 0. Select modal interception
@@ -1849,16 +2443,16 @@ Event::FocusLost => {
                                 }
                                 app.delete_char();
                             }
-                            (KeyModifiers::CONTROL, KeyCode::Char('v')) => {
+                            (KeyModifiers::CONTROL, KeyCode::Char('v') | KeyCode::Char('V') | KeyCode::Char('м') | KeyCode::Char('М')) => {
                                 paste_clipboard(&mut app, &mut clipboard, &bridge);
                             }
                             // Same paste on keys the terminal does not swallow: some
                             // hosts turn Ctrl+V into a text-only paste, which silently
                             // drops a picture on the clipboard.
-                            (KeyModifiers::ALT, KeyCode::Char('v')) => {
+                            (KeyModifiers::ALT, KeyCode::Char('v') | KeyCode::Char('V') | KeyCode::Char('м') | KeyCode::Char('М')) => {
                                 paste_clipboard(&mut app, &mut clipboard, &bridge);
                             }
-                            (m, KeyCode::Char('v'))
+                            (m, KeyCode::Char('v') | KeyCode::Char('V') | KeyCode::Char('м') | KeyCode::Char('М'))
                                 if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::SHIFT) =>
                             {
                                 paste_clipboard(&mut app, &mut clipboard, &bridge);
@@ -1871,6 +2465,10 @@ Event::FocusLost => {
                             }
                             (KeyModifiers::CONTROL, KeyCode::Char('p') | KeyCode::Char('з')) => {
                                 app.focus_prev_block();
+                            }
+                            (KeyModifiers::CONTROL, KeyCode::Char('b'))
+                            | (KeyModifiers::CONTROL, KeyCode::Char('и')) => {
+                                app.side_panel_open = !app.side_panel_open;
                             }
                             (KeyModifiers::CONTROL, KeyCode::Char('t')) => {                                if let Some(next) = app.next_thinking_level() {
                                     let result = Python::with_gil(|py| {
