@@ -528,7 +528,7 @@ class TestGetFileOutlinePython:
         monkeypatch.chdir(tmp_path)
         f = _write(tmp_path, "notes.txt", "some text\n")
         res = get_file_outline(str(f))
-        assert "only available for Python" in res
+        assert "not supported" in res.lower()
 
     # --- L1: Python file with SyntaxError ----------------------------------
     def test_outline_syntax_error(self, tmp_path, monkeypatch):
@@ -649,3 +649,94 @@ class TestGetFileOutlineCSharp:
         f = _write(tmp_path, "Color.cs", src)
         res = get_file_outline(str(f))
         assert "enum Color (line 1)" in res
+
+
+class TestGetFileOutlineMultiLanguage:
+    """get_file_outline for C/C++, JS/TS, Rust, Go, Java/Kotlin, Markdown, and configs."""
+
+    def test_outline_cpp(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        src = (
+            "#include <vector>\n"
+            "namespace solver {\n"
+            "class Inprocessor {\n"
+            "public:\n"
+            "    void simplify() {\n"
+            "        if (true) {}\n"
+            "    }\n"
+            "};\n"
+            "int run_pass(int x) {\n"
+            "    return x + 1;\n"
+            "}\n"
+            "} // namespace\n"
+        )
+        f = _write(tmp_path, "Inprocessor.cpp", src)
+        res = get_file_outline(str(f))
+        assert "namespace solver (line 2)" in res
+        assert "class Inprocessor (line 3)" in res
+        assert "simplify(...) (line 5)" in res
+        assert "run_pass(...) (line 9)" in res
+        assert "if(" not in res
+
+    def test_outline_js_and_ts(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        js = (
+            "export class Client {\n"
+            "    async fetchData(url) {\n"
+            "        return url;\n"
+            "    }\n"
+            "}\n"
+            "export const helper = (x) => x * 2;\n"
+            "function standalone() {}\n"
+        )
+        f_js = _write(tmp_path, "client.js", js)
+        res_js = get_file_outline(str(f_js))
+        assert "class Client (line 1)" in res_js
+        assert "fetchData(...) (line 2)" in res_js
+        assert "const helper(...) (line 6)" in res_js
+        assert "function standalone(...) (line 7)" in res_js
+
+        ts = "export interface Config {\n  host: string;\n}\nexport type ID = string;\n"
+        f_ts = _write(tmp_path, "types.ts", ts)
+        res_ts = get_file_outline(str(f_ts))
+        assert "interface Config (line 1)" in res_ts
+        assert "type ID (line 4)" in res_ts
+
+    def test_outline_rust_and_go(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        rs = (
+            "pub struct Engine {\n}\n"
+            "impl Engine {\n"
+            "    pub fn step(&mut self) {}\n"
+            "}\n"
+        )
+        res_rs = get_file_outline(str(_write(tmp_path, "lib.rs", rs)))
+        assert "struct Engine (line 1)" in res_rs
+        assert "impl Engine (line 3)" in res_rs
+        assert "fn step(...) (line 4)" in res_rs
+
+        go = "type Server struct {}\nfunc (s *Server) Start() {}\nfunc main() {}\n"
+        res_go = get_file_outline(str(_write(tmp_path, "main.go", go)))
+        assert "type Server struct (line 1)" in res_go
+        assert "func (s *Server) Start(...) (line 2)" in res_go
+        assert "func main(...) (line 3)" in res_go
+
+    def test_outline_markdown_and_toml(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        md = "# Title\n```py\n# comment not heading\n```\n## Section\n"
+        res_md = get_file_outline(str(_write(tmp_path, "README.md", md)))
+        assert "# Title (line 1)" in res_md
+        assert "  ## Section (line 5)" in res_md
+        assert "comment not heading" not in res_md
+
+        toml = "[project]\nname = 'x'\n[tool.ruff]\n"
+        res_toml = get_file_outline(str(_write(tmp_path, "pyproject.toml", toml)))
+        assert "[project] (line 1)" in res_toml
+        assert "[tool.ruff] (line 3)" in res_toml
+
+    def test_read_file_suggests_outline_for_cpp(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("argent.config.get_model_size_category", lambda m: "tiny")
+        f = _write(tmp_path, "big.cpp", "".join(f"int x{i} = {i};\n" for i in range(600)))
+        from argent.tools.file_ops import read_file
+        out = read_file(str(f))
+        assert "get_file_outline" in out

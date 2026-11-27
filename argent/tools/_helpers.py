@@ -1,16 +1,18 @@
-import os
-import re
 import difflib
+import os
 import py_compile
+import re
 import subprocess
 from pathlib import Path
 
-from src.agent.shell import run_text
-from rich.syntax import Syntax
 from rich.panel import Panel
-from argent.ui import console
+from rich.syntax import Syntax
+
 import argent.config as config
 from argent.logger import get_logger
+from argent.ui import console
+from src.agent.shell import run_text
+
 
 def get_hooks_dir() -> str:
     return config.get_hooks_dir()
@@ -230,7 +232,7 @@ def _validate_code_syntax(file_path: str) -> str | None:
                             if re.search(r"error CS(10\d{2}|1513|1514|1519|1525)\b", ln):
                                 syntax_errors.append(ln)
                     if syntax_errors:
-                        return f"C# Syntax Error:\n" + "\n".join(syntax_errors)
+                        return "C# Syntax Error:\n" + "\n".join(syntax_errors)
             except subprocess.TimeoutExpired:
                 pass
             except Exception:
@@ -239,6 +241,7 @@ def _validate_code_syntax(file_path: str) -> str | None:
     if lower_path.endswith('.json'):
         try:
             import json
+
             from argent.text_codec import read_text
             json.loads(read_text(file_path)[0])     # whatever encoding the file is in (a UTF-16 JSON is valid)
             return None
@@ -312,7 +315,7 @@ def _validate_code_syntax(file_path: str) -> str | None:
                                 syntax_errors.append(ln)
                     if syntax_errors:
                         return (
-                            f"TypeScript Syntax Error:\n"
+                            "TypeScript Syntax Error:\n"
                             + "\n".join(syntax_errors)
                         )
             finally:
@@ -366,6 +369,242 @@ def _csharp_outline(source: str) -> list:
         if mm and mm.group(1) not in _CS_METHOD_SKIP:
             out.append(f"    {mm.group(1)} {mm.group(2)}(...) (line {i})")
     return out
+
+
+_OUTLINE_CODE_EXTS = frozenset({
+    ".py", ".pyw", ".pyi",
+    ".cs",
+    ".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx",
+    ".js", ".jsx", ".mjs", ".cjs",
+    ".ts", ".tsx", ".mts", ".cts",
+    ".rs",
+    ".go",
+    ".java", ".kt", ".kts",
+    ".md", ".mdx", ".markdown",
+    ".json", ".toml", ".yaml", ".yml",
+})
+
+_C_STYLE_SKIP = _CS_METHOD_SKIP | {
+    "case", "default", "sizeof", "alignof", "typeof", "decltype",
+    "delete", "co_await", "co_return", "co_yield", "static_assert",
+}
+
+
+def _strip_block_comments_lines(lines: list[str]) -> list[tuple[int, str]]:
+    """Return (1-based lineno, code_without_block_or_line_comments) for C-style sources."""
+    import re
+    cleaned: list[tuple[int, str]] = []
+    in_block = False
+    for idx, raw in enumerate(lines, 1):
+        line = raw
+        if in_block:
+            end = line.find("*/")
+            if end == -1:
+                cleaned.append((idx, ""))
+                continue
+            line = line[end + 2:]
+            in_block = False
+        while "/*" in line:
+            start = line.find("/*")
+            end = line.find("*/", start + 2)
+            if end == -1:
+                line = line[:start]
+                in_block = True
+                break
+            line = line[:start] + " " + line[end + 2:]
+        line = re.sub(r"//.*$", "", line)
+        cleaned.append((idx, line))
+    return cleaned
+
+
+def _cpp_outline(source: str) -> list[str]:
+    import re
+    type_re = re.compile(
+        r"^\s*(?:template\s*<[^>]*>\s*)?"
+        r"(?:typedef\s+)?\b(namespace|class|struct|enum(?:\s+class)?|union)\s+"
+        r"([A-Za-z_]\w*(?:::[A-Za-z_]\w*)?)"
+    )
+    func_re = re.compile(
+        r"^\s*(?:template\s*<[^>]*>\s*)?"
+        r"(?:(?:inline|static|virtual|explicit|constexpr|consteval|extern|friend|override|final|__forceinline)\s+)*"
+        r"([A-Za-z_~][\w:<>\s\*&\[\]]*?)\s+"
+        r"([A-Za-z_~][\w:~]*)\s*\([^;]*\)"
+        r"(?:\s*(?:const|noexcept|override|final|->\s*[\w:<>\*&]+))*\s*(?:\{|$)"
+    )
+    out: list[str] = []
+    for idx, line in _strip_block_comments_lines(source.splitlines()):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        m = type_re.match(line)
+        if m:
+            out.append(f"{m.group(1)} {m.group(2)} (line {idx})")
+            continue
+        mm = func_re.match(line)
+        if mm:
+            ret_head = mm.group(1).strip().split()[0] if mm.group(1).strip() else ""
+            name = mm.group(2)
+            if ret_head in _C_STYLE_SKIP or name in _C_STYLE_SKIP:
+                continue
+            indent = "    " if line.startswith((" ", "\t")) and "::" not in name else ""
+            out.append(f"{indent}{name}(...) (line {idx})")
+    return out
+
+
+def _js_ts_outline(source: str) -> list[str]:
+    import re
+    decl_re = re.compile(
+        r"^\s*(?:export\s+(?:default\s+)?)?(?:declare\s+|abstract\s+)?"
+        r"\b(class|interface|type|enum)\s+([A-Za-z_$][\w$]*)"
+    )
+    fn_re = re.compile(
+        r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\("
+    )
+    const_fn_re = re.compile(
+        r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*"
+        r"(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)"
+    )
+    method_re = re.compile(
+        r"^\s+(?:(?:public|private|protected|static|async|readonly|override|get|set)\s+)*"
+        r"([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\([^;]*\)\s*(?::\s*[^\{=]+)?\{"
+    )
+    out: list[str] = []
+    for idx, line in _strip_block_comments_lines(source.splitlines()):
+        if not line.strip():
+            continue
+        if m := decl_re.match(line):
+            out.append(f"{m.group(1)} {m.group(2)} (line {idx})")
+        elif m := fn_re.match(line):
+            out.append(f"function {m.group(1)}(...) (line {idx})")
+        elif m := const_fn_re.match(line):
+            out.append(f"const {m.group(1)}(...) (line {idx})")
+        elif m := method_re.match(line):
+            name = m.group(1)
+            if name not in _C_STYLE_SKIP:
+                out.append(f"    {name}(...) (line {idx})")
+    return out
+
+
+def _rust_outline(source: str) -> list[str]:
+    import re
+    item_re = re.compile(
+        r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?"
+        r"\b(mod|struct|enum|trait|impl(?:<[^>]*>)?)\s+([^\s\{;]+(?:\s+for\s+[^\s\{]+)?)"
+    )
+    fn_re = re.compile(
+        r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+\"[^\"]+\"\s+)?"
+        r"\bfn\s+([A-Za-z_]\w*)"
+    )
+    macro_re = re.compile(r"^\s*macro_rules!\s+([A-Za-z_]\w*)")
+    out: list[str] = []
+    for idx, line in _strip_block_comments_lines(source.splitlines()):
+        if not line.strip():
+            continue
+        if m := item_re.match(line):
+            out.append(f"{m.group(1)} {m.group(2)} (line {idx})")
+        elif m := fn_re.match(line):
+            indent = "    " if line.startswith((" ", "\t")) else ""
+            out.append(f"{indent}fn {m.group(1)}(...) (line {idx})")
+        elif m := macro_re.match(line):
+            out.append(f"macro_rules! {m.group(1)} (line {idx})")
+    return out
+
+
+def _go_outline(source: str) -> list[str]:
+    import re
+    type_re = re.compile(r"^\s*type\s+([A-Za-z_]\w*)\s+(struct|interface)\b")
+    func_re = re.compile(r"^\s*func\s+(?:\(([^)]+)\)\s*)?([A-Za-z_]\w*)\s*\(")
+    out: list[str] = []
+    for idx, line in _strip_block_comments_lines(source.splitlines()):
+        if m := type_re.match(line):
+            out.append(f"type {m.group(1)} {m.group(2)} (line {idx})")
+        elif m := func_re.match(line):
+            recv = f"({m.group(1)}) " if m.group(1) else ""
+            out.append(f"func {recv}{m.group(2)}(...) (line {idx})")
+    return out
+
+
+def _java_kt_outline(source: str) -> list[str]:
+    import re
+    type_re = re.compile(
+        r"^\s*(?:(?:public|private|protected|internal|abstract|final|sealed|open|data|enum|static)\s+)*"
+        r"\b(class|interface|enum|record|object)\s+([A-Za-z_]\w*)"
+    )
+    kt_fun_re = re.compile(
+        r"^\s*(?:(?:public|private|protected|internal|override|suspend|inline|open|final)\s+)*"
+        r"\bfun\s+(?:<[^>]*>\s*)?([A-Za-z_]\w*)\s*\("
+    )
+    java_method_re = re.compile(
+        r"^\s+(?:(?:public|private|protected|static|final|synchronized|abstract|native|default)\s+)*"
+        r"([\w<>\[\],\.\?]+)\s+([A-Za-z_]\w*)\s*\([^;{}]*\)\s*(?:throws\s+[\w,\s]+)?\{"
+    )
+    out: list[str] = []
+    for idx, line in _strip_block_comments_lines(source.splitlines()):
+        if m := type_re.match(line):
+            out.append(f"{m.group(1)} {m.group(2)} (line {idx})")
+        elif m := kt_fun_re.match(line):
+            indent = "    " if line.startswith((" ", "\t")) else ""
+            out.append(f"{indent}fun {m.group(1)}(...) (line {idx})")
+        elif m := java_method_re.match(line):
+            if m.group(1) not in _C_STYLE_SKIP and m.group(2) not in _C_STYLE_SKIP:
+                out.append(f"    {m.group(1)} {m.group(2)}(...) (line {idx})")
+    return out
+
+
+def _markdown_outline(source: str) -> list[str]:
+    import re
+    heading_re = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+    out: list[str] = []
+    in_fence = False
+    for idx, line in enumerate(source.splitlines(), 1):
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if m := heading_re.match(line):
+            indent = "  " * (len(m.group(1)) - 1)
+            out.append(f"{indent}{m.group(1)} {m.group(2)} (line {idx})")
+    return out
+
+
+def _structured_config_outline(source: str, suffix: str) -> list[str]:
+    import re
+    out: list[str] = []
+    if suffix == ".json":
+        for idx, line in enumerate(source.splitlines(), 1):
+            if m := re.match(r'^  "([^"]+)"\s*:', line):
+                out.append(f"{m.group(1)} (line {idx})")
+    elif suffix == ".toml":
+        for idx, line in enumerate(source.splitlines(), 1):
+            if m := re.match(r"^\s*(\[\[?[^\]]+\]\]?)\s*(?:#.*)?$", line):
+                out.append(f"{m.group(1)} (line {idx})")
+    elif suffix in (".yaml", ".yml"):
+        for idx, line in enumerate(source.splitlines(), 1):
+            if m := re.match(r"^([A-Za-z0-9_.\-]+)\s*:(?:\s|$)", line):
+                out.append(f"{m.group(1)} (line {idx})")
+    return out
+
+
+def _generic_outline(source: str, suffix: str) -> list[str]:
+    """Return structural outline lines for supported non-Python/non-C# files."""
+    ext = suffix.lower()
+    if ext in (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx"):
+        return _cpp_outline(source)
+    if ext in (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"):
+        return _js_ts_outline(source)
+    if ext == ".rs":
+        return _rust_outline(source)
+    if ext == ".go":
+        return _go_outline(source)
+    if ext in (".java", ".kt", ".kts"):
+        return _java_kt_outline(source)
+    if ext in (".md", ".mdx", ".markdown"):
+        return _markdown_outline(source)
+    if ext in (".json", ".toml", ".yaml", ".yml"):
+        return _structured_config_outline(source, ext)
+    return []
 
 
 def _maybe_unescape_content(text: str) -> str:

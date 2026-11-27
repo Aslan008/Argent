@@ -77,8 +77,11 @@ class SkillManager:
             return flat, "flat"
         return None, None
 
-    def list_skills(self) -> List[Dict[str, str]]:
+    def list_skills(self, include_disabled: bool = False) -> List[Dict]:
         """List all skills (flat and folder-based) with their descriptions."""
+        from argent.config import get_disabled_skills
+
+        disabled = set(get_disabled_skills())
         skills = []
         if not self.skills_dir.exists():
             return skills
@@ -89,15 +92,20 @@ class SkillManager:
                 path, kind = item / SKILL_FILE, "folder"
             else:
                 continue
+            name = item.stem if kind == "flat" else item.name
+            enabled = name not in disabled
+            if not include_disabled and not enabled:
+                continue
             try:
                 meta, _ = self._parse_frontmatter(path.read_text(encoding="utf-8"))
             except Exception:
                 meta = {}
             skills.append({
-                "name": item.stem if kind == "flat" else item.name,
-                "display_name": meta.get("name") or (item.stem if kind == "flat" else item.name),
+                "name": name,
+                "display_name": meta.get("name") or name,
                 "description": meta.get("description", "No description provided."),
                 "kind": kind,
+                "enabled": enabled,
             })
         return skills
 
@@ -133,6 +141,10 @@ class SkillManager:
         """Read a skill's instructions. For folder skills, also surface the
         allowed-tools and a manifest of bundled resources the model can use.
         Foreign (Claude Code / Cursor) tool names get an Argent translation."""
+        from argent.config import get_disabled_skills
+
+        if name in set(get_disabled_skills()):
+            return None
         path, kind = self._resolve(name)
         if not path:
             return None
@@ -197,6 +209,9 @@ class SkillManager:
                 shutil.rmtree(path.parent)
             else:
                 path.unlink()
+            from argent.config import get_disabled_skills, set_disabled_skills
+            disabled = [s for s in get_disabled_skills() if s != name]
+            set_disabled_skills(disabled)
             return f"Skill '{name}' deleted."
         except Exception as e:
             return f"Error deleting skill: {e}"

@@ -70,7 +70,7 @@ leeth = ["torch", "transformers", "scipy", "onnx", "onnxruntime", "safetensors"]
 # "async def functions are not natively supported" — 49 of them, which hid 129
 # working tests behind phantom failures. hypothesis likewise: three files cannot
 # even be collected without it.
-dev = ["pytest", "pytest-asyncio", "pytest-timeout", "pytest-cov", "hypothesis", "ruff"]
+dev = ["pytest", "pytest-asyncio", "pytest-timeout", "pytest-cov", "hypothesis", "ruff", "mypy"]
 
 [project.scripts]
 argent = "argent.main:main"
@@ -102,9 +102,20 @@ extend-exclude = [
 ]
 
 [tool.ruff.lint]
-# Gate on errors that are bugs, not on style: undefined names, syntax errors,
-# shadowed definitions and broken f-strings. The full F set (unused imports,
-# unused variables) is deliberately not enabled yet — it would be a 900-item
-# cleanup, and an `--fix` sweep across this tree is not a safe change.
-select = ["E9", "F63", "F7", "F82"]
+# Gate on bug-catching rules across the codebase: syntax/undefined-name errors plus
+# high-signal bug checks without noisy style churn on legacy code.
+select = ["E9", "F63", "F7", "F82", "B009", "B011", "B017", "B034", "UP041"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/lmtrust/test_blind_spots_vibe.py" = ["B009"]
+"tests/test_leeth_contrastive.py" = ["B011"]
+"tests/test_watches.py" = ["B017"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+follow_imports = "silent"
+warn_unused_ignores = true
+explicit_package_bases = true
+namespace_packages = true
 

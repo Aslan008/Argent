@@ -3,23 +3,24 @@ import os
 import shutil
 from pathlib import Path
 from typing import Any
+
 from argent.file_tracker import snapshot
+from argent.logger import get_logger
 from argent.memory_manager import memory
 from argent.text_codec import read_text, sniff_file, write_text
 from argent.tools._helpers import (
-    _resolve_path,
+    _changed_region_preview,
     _is_plugin_path_restricted,
     _is_unity_meta_restricted,
-    _validate_code_syntax,
-    _print_diff,
-    _shift_indent,
-    _maybe_unescape_content,
-    _changed_region_preview,
-    _unity_script_placement_error,
-    _strip_read_line_numbers,
     _maybe_reload_plugin,
+    _maybe_unescape_content,
+    _print_diff,
+    _resolve_path,
+    _shift_indent,
+    _strip_read_line_numbers,
+    _unity_script_placement_error,
+    _validate_code_syntax,
 )
-from argent.logger import get_logger
 
 log = get_logger("tools")
 
@@ -144,8 +145,9 @@ def read_file(path: str, start_line: int = None, end_line: int = None) -> str:
         if ranged:
             return f"[Lines {first}-{shown_to} of {total}]\n" + body
         if total > max_lines:
+            from argent.tools._helpers import _OUTLINE_CODE_EXTS
             nav = (" or get_file_outline to jump straight to a symbol"
-                   if path.suffix.lower() in (".py", ".cs") else "")
+                   if path.suffix.lower() in _OUTLINE_CODE_EXTS else "")
             return (f"[File exceeds {max_lines} lines ({total} total). Showing first "
                     f"{max_lines}. Use start_line/end_line to read specific "
                     f"sections{nav}.]\n" + body)
@@ -986,7 +988,15 @@ def _parse_multi_replace_changes(raw_input):
 def _apply_atomic_multi_replace(file_path: str, file_edits: list) -> str:
     """Atomically apply multiple text replacements to a single file, sorted bottom-to-top."""
     try:
-        from argent.tools._helpers import _print_diff, _validate_code_syntax, _maybe_unescape_content, _strip_read_line_numbers, _shift_indent, _build_match_hint, _maybe_reload_plugin
+        from argent.tools._helpers import (
+            _build_match_hint,
+            _maybe_reload_plugin,
+            _maybe_unescape_content,
+            _print_diff,
+            _shift_indent,
+            _strip_read_line_numbers,
+            _validate_code_syntax,
+        )
         path = _resolve_path(file_path)
         if not path.exists():
             return f"Error: File '{file_path}' does not exist."
@@ -1131,7 +1141,7 @@ def multi_replace_in_file(changes_json) -> str:
 
         for idx, change in enumerate(changes):
             if not isinstance(change, dict):
-                report.append(f"Skipping change: item is not an object.")
+                report.append("Skipping change: item is not an object.")
                 continue
 
             fp = change.get("path")
@@ -1174,7 +1184,7 @@ def multi_replace_in_file(changes_json) -> str:
         return f"Error executing multi_replace: {e}"
 
 def get_file_outline(path: str) -> str:
-    """Analyzes a Python file and returns a structured outline of its contents."""
+    """Analyze a source/structured file and return a structured outline of its symbols/sections."""
     try:
         given = path
         path = _resolve_path(path)
@@ -1184,16 +1194,27 @@ def get_file_outline(path: str) -> str:
             return f"Error: '{given}' is not a file."
 
         source, _codec = read_text(path)
+        suffix = path.suffix.lower()
 
-        if path.suffix.lower() == ".cs":
+        if suffix == ".cs":
             from argent.tools._helpers import _csharp_outline
             cs_outline = _csharp_outline(source)
             if not cs_outline:
                 return f"No classes or methods found in '{given}'."
             return f"Outline of '{given}':\n" + "\n".join(cs_outline)
 
-        if path.suffix.lower() != ".py":
-            return f"Error: Outline is only available for Python (.py) and C# (.cs) files, not '{path.suffix}'."
+        if suffix not in (".py", ".pyw", ".pyi"):
+            from argent.tools._helpers import _OUTLINE_CODE_EXTS, _generic_outline
+            if suffix not in _OUTLINE_CODE_EXTS:
+                supported = ", ".join(sorted(_OUTLINE_CODE_EXTS))
+                return (
+                    f"Error: Outline is not supported for '{suffix or '(no extension)'}' files. "
+                    f"Supported extensions: {supported}."
+                )
+            gen_outline = _generic_outline(source, suffix)
+            if not gen_outline:
+                return f"No significant structures found in '{given}'."
+            return f"Outline of '{given}':\n" + "\n".join(gen_outline)
 
         try:
             tree = ast.parse(source)

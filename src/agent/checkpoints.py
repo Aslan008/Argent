@@ -43,6 +43,10 @@ log = get_logger("checkpoints")
 
 CHECKPOINT_PREFIX = "Argent Checkpoint:"
 CHECKPOINT_REFS = "refs/argent/checkpoints"
+# Branch snapshots are the same kind of commit (working tree, parent HEAD), kept
+# in their own namespace: `/rewind` lists only turn checkpoints, and the branch
+# pruning below must never delete a snapshot a chat branch still points at.
+BRANCH_REFS = "refs/argent/branches"
 KEEP_CHECKPOINTS = 50      # older snapshot refs are dropped (their objects go with the next git gc)
 
 # Flipped by /vibe and tests; ON by default — fearless rewind is the point.
@@ -85,19 +89,18 @@ def _checked(res: subprocess.CompletedProcess, what: str) -> str:
     return res.stdout.strip()
 
 
-def create_checkpoint(message: str) -> str | None:
-    """Snapshot the working tree (tracked + untracked, .gitignore respected) as a
-    commit under refs/argent/checkpoints/ — not on the branch.
+def _commit_working_tree(message: str) -> str | None:
+    """A commit-tree of the working tree (tracked + untracked, .gitignore respected),
+    parented on HEAD but not on any branch.
 
-    Returns the short sha, or None when the tree is clean. Raises
-    CheckpointError when git itself fails (e.g. user.email not configured).
-    The branch, HEAD and the user's index are left exactly as they were.
+    Returns the full sha, or None when the files match HEAD. Raises CheckpointError
+    when git itself fails. The branch, HEAD and the user's index are untouched.
     """
     if not _git("status", "--porcelain").stdout.strip():
         return None  # clean tree: HEAD itself is the state
     head = current_head()
     if head is None:
-        raise CheckpointError("the repository has no commits yet — nothing to anchor a checkpoint to")
+        raise CheckpointError("the repository has no commits yet — nothing to anchor a snapshot to")
     tmp_index = Path(_checked(_git("rev-parse", "--git-path", f"argent-checkpoint-{os.getpid()}.index"),
                               "rev-parse")).resolve()
     real_index = Path(_checked(_git("rev-parse", "--git-path", "index"), "rev-parse")).resolve()
@@ -113,11 +116,105 @@ def create_checkpoint(message: str) -> str | None:
         tmp_index.unlink(missing_ok=True)
     if tree == _git("rev-parse", f"{head}^{{tree}}").stdout.strip():
         return None  # only the index differed from HEAD, the files did not
-    sha = _checked(_git("commit-tree", tree, "-p", head, "-m", f"{CHECKPOINT_PREFIX} {message}"), "commit-tree")
+    return _checked(_git("commit-tree", tree, "-p", head, "-m", f"{CHECKPOINT_PREFIX} {message}"),
+                    "commit-tree")
+
+
+def create_checkpoint(message: str) -> str | None:
+    """Snapshot the working tree as a turn checkpoint under refs/argent/checkpoints/.
+
+    Returns the short sha, or None when the tree is clean. Raises
+    CheckpointError when git itself fails (e.g. user.email not configured).
+    """
+    sha = _commit_working_tree(message)
+    if sha is None:
+        return None
     _checked(_git("update-ref", f"{CHECKPOINT_REFS}/{time.time_ns():020d}", sha), "update-ref")
     _prune_checkpoints()
     invalidate_checkpoint_cache()
     return _git("rev-parse", "--short", sha).stdout.strip()
+
+
+def branch_ref_name(session_id: str) -> str:
+    """The ref a chat branch's file snapshot lives under.
+
+    The session id is mostly safe already, but a ref name has its own rules
+    (spaces, `~^:?*[`, a leading dot), and model names reach the id. The hash
+    keeps two ids that sanitize to the same text apart.
+    """
+    import hashlib
+
+    raw = str(session_id or "")
+    safe = re.sub(r"[^0-9A-Za-z._-]+", "-", raw).strip("-.")[:80] or "branch"
+    digest = hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:10]
+    return f"{BRANCH_REFS}/{safe}-{digest}"
+
+
+def create_branch_snapshot(session_id: str, label: str = "") -> dict | None:
+    """Snapshot the working tree for a chat branch.
+
+    Returns `None` outside a git repository (the branch is chat-only), or a
+    JSON-safe block:
+
+        {"repo", "head", "checkpoint", "clean", "at"}
+
+    `checkpoint` is None when the tree was clean — HEAD itself is the state.
+    Raises CheckpointError when git fails: the caller must abort branching
+    rather than save a branch whose snapshot silently says something else.
+    """
+    if not is_git_repo():
+        return None
+    head = current_head()
+    if head is None:
+        raise CheckpointError("the repository has no commits yet — nothing to snapshot")
+    repo = _git("rev-parse", "--show-toplevel").stdout.strip()
+    sha = _commit_working_tree(f"branch {label or session_id} at {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    if sha is None:
+        return {"repo": repo, "head": head, "checkpoint": None,
+                "clean": True, "at": _now_iso()}
+    _checked(_git("update-ref", branch_ref_name(session_id), sha), "update-ref")
+    return {"repo": repo, "head": head,
+            "checkpoint": _git("rev-parse", "--short", sha).stdout.strip(),
+            "clean": False, "at": _now_iso()}
+
+
+def delete_branch_snapshot(session_id: str) -> None:
+    """Forget a chat branch's snapshot ref. Objects go with the next `git gc`."""
+    _git("update-ref", "-d", branch_ref_name(session_id))
+
+
+def restore_branch_snapshot(snapshot: dict) -> str:
+    """Put the files back to a chat branch's snapshot.
+
+    A clean snapshot is just its base commit; a dirty one is a snapshot commit
+    and goes through `rewind_to` (stash first, refuse if real commits are in
+    the way). Raises CheckpointError when the state cannot be restored.
+    """
+    if not isinstance(snapshot, dict) or not snapshot:
+        raise CheckpointError("у ветки нет снимка файлов")
+    if not is_git_repo():
+        raise CheckpointError("текущая директория — не git-репозиторий")
+    repo = snapshot.get("repo") or ""
+    here = _git("rev-parse", "--show-toplevel").stdout.strip()
+    if repo and here and os.path.normcase(os.path.abspath(repo)) != os.path.normcase(os.path.abspath(here)):
+        raise CheckpointError(f"снимок сделан в другом репозитории: {repo}")
+    if snapshot.get("clean"):
+        head = snapshot.get("head")
+        if not head:
+            raise CheckpointError("в снимке ветки нет базового коммита")
+        if current_head() == head:
+            return "Файлы уже в состоянии этой ветки."
+        return rewind_to_base(head)
+    checkpoint = snapshot.get("checkpoint")
+    if not checkpoint:
+        raise CheckpointError("в снимке ветки нет чекпоинта")
+    return rewind_to(checkpoint)
+
+
+def _now_iso() -> str:
+    from datetime import datetime
+
+    return datetime.now().isoformat()
 
 
 def _snapshot_refs() -> list[str]:
@@ -134,7 +231,12 @@ def _prune_checkpoints() -> None:
 
 
 def _is_snapshot(full_sha: str) -> bool:
-    return bool(_git("for-each-ref", f"--points-at={full_sha}", "--format=%(refname)", CHECKPOINT_REFS).stdout.strip())
+    """A commit-tree snapshot, from either namespace: turn checkpoints and
+    chat-branch snapshots are the same object under different lifetimes."""
+    for refs in (CHECKPOINT_REFS, BRANCH_REFS):
+        if _git("for-each-ref", f"--points-at={full_sha}", "--format=%(refname)", refs).stdout.strip():
+            return True
+    return False
 
 
 class CheckpointResult(NamedTuple):

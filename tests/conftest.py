@@ -218,8 +218,34 @@ def _no_fast_path_unless_asked(monkeypatch, request):
 
 
 @pytest.fixture(autouse=True)
+def _default_chromium_for_unit_tests(monkeypatch, request):
+    """Existing browser unit tests mock _launch_isolated expecting Playwright Chromium rather
+    than spawning a host-installed obscura.exe. Tests of Obscura opt out via real_getters."""
+    if request.node.get_closest_marker("real_getters"):
+        return
+    import argent.config as config
+    monkeypatch.setattr(config, "get_browser_engine", lambda: "chromium")
+
+
+@pytest.fixture(autouse=True)
 def _own_rooms_folder(tmp_path_factory, monkeypatch):
     """The person's own rooms live in one folder for the whole Argent (src/rooms/session.user_rooms_dir).
     A test gets an empty one of its own, so it neither sees the developer's rooms nor leaves any behind."""
     monkeypatch.setenv("ARGENT_ROOMS_DIR", str(tmp_path_factory.mktemp("own_rooms") / ".argent" / "rooms"))
     yield
+
+
+@pytest.fixture(autouse=True)
+def _isolate_compaction_state():
+    """Compaction history and precomputed summary are process-wide (backlog 6a).
+    Reset before and after each test so tests never depend on run order."""
+    import sys
+
+    def _reset():
+        mod = sys.modules.get("src.agent.compaction_log")
+        if mod is not None:
+            mod.reset_compaction_history()
+
+    _reset()
+    yield
+    _reset()

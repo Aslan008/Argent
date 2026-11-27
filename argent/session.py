@@ -43,9 +43,11 @@ AUTO_SAVE_INTERVAL = 5
 _SUFFIX = ".json.gz"
 
 # Fields the index carries. Everything a listing shows, and nothing that would
-# make the index as big as the sessions it indexes.
+# make the index as big as the sessions it indexes. The branch block is small
+# (a name, three ids and a file snapshot) and lets a save recover the branch
+# identity without decompressing the session it is about to overwrite.
 _META_FIELDS = ("id", "saved_at", "model", "provider", "message_count",
-                "preview", "cwd", "label", "spent")
+                "preview", "cwd", "label", "spent", "branch")
 
 _SESSION_LOCK = threading.RLock()
 _LAST_STAMP: datetime | None = None
@@ -89,6 +91,12 @@ def _new_session_id(model: str) -> str:
             return base
         # Fallback if multiple generated in the same second
         return f"{base}-{uuid.uuid4().hex[:6]}"
+
+
+def new_session_id(model: str = "unknown") -> str:
+    """Public id generator: a branch needs its id before it is first saved,
+    because its file snapshot is stored under that id."""
+    return _new_session_id(model)
 
 
 def _make_serializable(messages) -> list:
@@ -184,13 +192,31 @@ def _write_index(index: dict) -> None:
         log.warning("could not write session index: %s", e)
 
 
+def _meta_from_data(data: dict, session_id: str = "") -> dict:
+    """The index entry for a session payload.
+
+    Branch fields are flattened for listing and searching; the whole small
+    branch block rides along so an autosave can recover it without opening the
+    session file.
+    """
+    session_id = str(data.get("id") or session_id or "")
+    branch = data.get("branch") if isinstance(data.get("branch"), dict) else {}
+    meta = {k: data.get(k) for k in _META_FIELDS if k != "branch"}
+    meta["id"] = session_id
+    meta["branch"] = branch
+    meta["branch_name"] = str(branch.get("name") or "")
+    meta["root_id"] = str(branch.get("root_id") or session_id)
+    meta["parent_id"] = str(branch.get("parent_id") or "")
+    return meta
+
+
 def _meta_from_file(path: Path) -> dict:
     """Read one session's metadata off disk. Only for files the index misses."""
     session_id = _session_id_from_path(path)
     try:
         with gzip.open(path, "rt", encoding="utf-8") as f:
             data = json.load(f)
-        return {k: data.get(k) for k in _META_FIELDS} | {"id": data.get("id", session_id)}
+        return _meta_from_data(data, session_id)
     except Exception:
         # If the file is corrupt or empty, use its creation time
         try:
@@ -198,10 +224,11 @@ def _meta_from_file(path: Path) -> dict:
             saved_at = datetime.fromtimestamp(mtime).isoformat()
         except OSError:
             saved_at = ""
-            
+
         return {"id": session_id, "saved_at": saved_at, "model": "", "provider": "",
                 "message_count": 0, "preview": "[corrupted session]", "cwd": "",
-                "label": "", "spent": ""}
+                "label": "", "spent": "", "branch": {}, "branch_name": "",
+                "root_id": session_id, "parent_id": ""}
 
 
 def _sync_index() -> dict:
@@ -224,7 +251,61 @@ def _sync_index() -> dict:
         return index
 
 
+def get_index_entry(session_id: str) -> dict | None:
+    """One session's index entry, or None. Reads the index alone: no session
+    is decompressed, which matters on the autosave path."""
+    if not session_id:
+        return None
+    entry = _read_index().get(str(session_id))
+    return dict(entry) if isinstance(entry, dict) else None
+
+
 # --- the operations ---------------------------------------------------------
+
+def _write_session_data(data: dict) -> None:
+    """Write one session payload and its index entry atomically."""
+    session_id = str(data.get("id") or "")
+    path = _session_path(session_id)
+    from argent.atomic_io import atomic_write_bytes
+
+    def _write(fh):
+        from argent.text_safety import repair_surrogates
+        payload = repair_surrogates(
+            json.dumps(data, ensure_ascii=False, default=str))
+        with gzip.GzipFile(fileobj=fh, mode="wb") as gz:
+            gz.write(payload.encode("utf-8"))
+
+    atomic_write_bytes(path, _write)
+
+    try:
+        # Sync index instead of trusting the read, to prevent losing other entries if corrupt
+        index = _sync_index()
+        index[session_id] = _meta_from_data(data, session_id)
+        _write_index(index)
+    except Exception as e:
+        log.error("Failed to update index for session %s: %s", session_id, e)
+
+
+def update_session_branch(session_id: str, branch: dict | None) -> bool:
+    """Change only the branch block of an existing session (rename, snapshot).
+
+    The transcript, label and `saved_at` stay as they were: renaming a branch
+    is not a new save and must not make it jump to the top of the listing.
+    """
+    data = load_session(session_id)
+    if not data:
+        return False
+    if branch:
+        data["branch"] = branch
+    else:
+        data.pop("branch", None)
+    try:
+        _write_session_data(data)
+        return True
+    except Exception as e:
+        log.warning("could not update branch metadata for %s: %s", session_id, e)
+        return False
+
 
 def save_session(messages: list, metadata: dict = None, session_id: str = None,
                  label: str = None, state: dict = None, usage: dict = None) -> str | None:
@@ -268,6 +349,9 @@ def save_session(messages: list, metadata: dict = None, session_id: str = None,
             "preview": first_user[:80],
             "messages": safe_messages,
         }
+        branch = metadata.get("branch")
+        if isinstance(branch, dict) and branch:
+            data["branch"] = branch
         if state:
             data["state"] = state
         if usage:
@@ -276,26 +360,7 @@ def save_session(messages: list, metadata: dict = None, session_id: str = None,
             # open every session file to say what it cost is not a listing.
             data["spent"] = _spent_summary(usage)
 
-        path = _session_path(session_id)
-        from argent.atomic_io import atomic_write_bytes
-
-        def _write(fh):
-            from argent.text_safety import repair_surrogates
-            payload = repair_surrogates(
-                json.dumps(data, ensure_ascii=False, default=str))
-            with gzip.GzipFile(fileobj=fh, mode="wb") as gz:
-                gz.write(payload.encode("utf-8"))
-
-        atomic_write_bytes(path, _write)
-
-        try:
-            # Sync index instead of trusting the read, to prevent losing other entries if corrupt
-            index = _sync_index()
-            index[session_id] = {k: data.get(k) for k in _META_FIELDS}
-            _write_index(index)
-        except Exception as e:
-            log.error("Failed to update index for session %s: %s", session_id, e)
-
+        _write_session_data(data)
         _cleanup_old_sessions()
         log.info("Session saved: %s (%d messages)", session_id, len(safe_messages))
         return session_id
@@ -387,17 +452,20 @@ def list_sessions(query: str = None) -> list[dict]:
                     sessions = [s for s in sessions
                                 if needle in " ".join(str(s.get(k) or "")
                                                       for k in ("id", "label", "preview",
-                                                                "model", "provider", "cwd")).lower()]
+                                                                "model", "provider", "cwd",
+                                                                "branch_name")).lower()]
             except Exception:
                 sessions = [s for s in sessions
                             if needle in " ".join(str(s.get(k) or "")
                                                   for k in ("id", "label", "preview",
-                                                            "model", "provider", "cwd")).lower()]
+                                                            "model", "provider", "cwd",
+                                                            "branch_name")).lower()]
         else:
             sessions = [s for s in sessions
                         if needle in " ".join(str(s.get(k) or "")
                                               for k in ("id", "label", "preview",
-                                                        "model", "provider", "cwd")).lower()]
+                                                        "model", "provider", "cwd",
+                                                        "branch_name")).lower()]
     sessions.sort(key=lambda s: s.get("saved_at") or "", reverse=True)
     return sessions
 
@@ -417,7 +485,7 @@ def find_session(reference: str, sessions: list = None) -> dict | None:
         matches = [s for s in sessions
                    if needle in " ".join(str(s.get(k) or "")
                                          for k in ("id", "label", "preview",
-                                                   "model", "cwd")).lower()]
+                                                   "model", "cwd", "branch_name")).lower()]
         # We assume `sessions` is already sorted newest-first by the caller.
         sorted_sessions = sessions
 
@@ -445,7 +513,16 @@ def delete_session(session_id: str) -> bool:
             except OSError as e:
                 log.warning("could not delete session file: %s", e)
                 return False
-        
+
+        # The branch snapshot commit is referenced from a separate namespace;
+        # leave it behind and a deleted branch keeps a tree snapshot alive.
+        try:
+            from src.agent.checkpoints import delete_branch_snapshot
+
+            delete_branch_snapshot(session_id)
+        except Exception:
+            pass
+
         # Always try to remove from index even if file didn't exist (cleanup zombie index entry)
         index = _read_index()
         if index.pop(session_id, None) is not None:
@@ -460,9 +537,47 @@ def get_last_session(cwd: str = None) -> dict | None:
     return sessions[0] if sessions else None
 
 
+def family_key(session: dict) -> str:
+    """The family a session belongs to. A root without a branch block is its
+    own family; a child always carries the root's id."""
+    return str(session.get("root_id") or session.get("id") or "")
+
+
 def _cleanup_old_sessions():
-    """Remove oldest sessions if exceeding MAX_SESSIONS."""
+    """Remove the oldest sessions if exceeding MAX_SESSIONS.
+
+    Branches are evicted with their whole family, never one at a time: a
+    surviving child whose parent was deleted is still loadable, but the tree
+    in `/branches` and the parent chain would be full of holes. The family
+    that was just saved is the newest and is never the one evicted.
+    """
     max_count = max(1, MAX_SESSIONS)
     with _SESSION_LOCK:
-        for s in list_sessions()[max_count:]:
-            delete_session(s["id"])
+        sessions = list_sessions()
+        if len(sessions) <= max_count:
+            return
+        families: dict[str, list[dict]] = {}
+        for s in sessions:
+            families.setdefault(family_key(s), []).append(s)
+        ordered = sorted(
+            families.values(),
+            key=lambda group: max((s.get("saved_at") or "") for s in group),
+            reverse=True,
+        )
+        keep: set[str] = set()
+        total = 0
+        for group in ordered:
+            group = sorted(group, key=lambda s: s.get("saved_at") or "", reverse=True)
+            if total + len(group) <= max_count:
+                keep.update(s["id"] for s in group)
+                total += len(group)
+            elif total == 0:
+                # One family is larger than the whole cap: keep its newest
+                # sessions rather than deleting the conversation in use.
+                keep.update(s["id"] for s in group[:max_count])
+                total = max_count
+            else:
+                break
+        for s in sessions:
+            if s["id"] not in keep:
+                delete_session(s["id"])

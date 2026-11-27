@@ -11,4 +11,5 @@
 # Lighter installs:
 #   pip install -e .                     terminal agent only
 #   pip install -e .[rag]                + semantic search
--e .[rag,browser,research]
+#   pip install -e .[leeth]              + local Leeth neural router / bulk tools
+-e .[rag,browser,research,leeth]

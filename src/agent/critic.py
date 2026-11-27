@@ -91,7 +91,7 @@ CRITIC_SYSTEM = (
 )
 
 
-def build_critique_task(target: str, goal: str = None, what: str = "plan / idea", max_chars: int = 32000) -> str:
+def build_critique_task(target: str, goal: str | None = None, what: str = "plan / idea", max_chars: int = 32000) -> str:
     """The task message handed to the Critic sub-agent."""
     g = (goal or "").strip() or "n/a"
     raw_target = (target or "").strip()

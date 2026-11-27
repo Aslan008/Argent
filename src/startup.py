@@ -112,16 +112,9 @@ def _save_before_switching(agent) -> None:
     if not any(isinstance(m, dict) and m.get("role") == "user" for m in messages):
         return
     try:
-        from argent.config import get_provider
-        from argent.session import save_session
+        from argent.session_persist import save_agent_session
 
-        saved_id = save_session(
-            messages,
-            {"model": getattr(agent, "model_name", "unknown"), "provider": get_provider()},
-            session_id=getattr(agent, "session_id", None),
-        )
-        if saved_id:
-            agent.session_id = saved_id
+        save_agent_session(agent)
     except Exception:
         pass
 
@@ -257,6 +250,11 @@ def restore_session(agent, meta: dict, io: Optional[StartupIO] = None, replace: 
 
     agent.messages = data["messages"]
     agent.session_id = data.get("id") or meta["id"]
+    branch = data.get("branch")
+    try:
+        agent.branch_info = branch if isinstance(branch, dict) else None
+    except Exception:
+        pass
     if hasattr(agent, "reset_turn_records"):
         agent.reset_turn_records()
     from src.agent.compaction_log import reset_compaction_history

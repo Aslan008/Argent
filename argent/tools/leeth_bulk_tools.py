@@ -41,10 +41,22 @@ def _leeth2():
         if _V2 is None:
             from pathlib import Path
 
-            from src.leeth2.runtime import Leeth2Runtime
+            try:
+                from src.leeth2.runtime import Leeth2Runtime
+            except ImportError as e:
+                raise RuntimeError(
+                    f"Leeth tools require the 'leeth' optional dependencies (transformers, safetensors, torch). "
+                    f"Install them with: pip install -e \".[leeth]\" ({e})"
+                ) from e
 
             default = Path(__file__).resolve().parents[1] / ".argent" / "models" / "leeth2" / "final"
-            _V2 = Leeth2Runtime.load(os.environ.get("LEETH2_MODEL_DIR") or default)
+            try:
+                _V2 = Leeth2Runtime.load(os.environ.get("LEETH2_MODEL_DIR") or default)
+            except ImportError as e:
+                raise RuntimeError(
+                    f"Leeth tools require the 'leeth' optional dependencies (transformers, safetensors, torch). "
+                    f"Install them with: pip install -e \".[leeth]\" ({e})"
+                ) from e
         return _V2
 
 

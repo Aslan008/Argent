@@ -103,6 +103,49 @@ class HookManager:
         # Clear existing module cache for loaded plugins to force fresh imports
         self._load_plugins()
 
+    def list_plugins(self) -> list[dict]:
+        """List all discovered plugins with their enabled status."""
+        if not self.hooks_dir.exists():
+            return []
+        disabled = set(get_disabled_plugins())
+        plugins = []
+        for item in sorted(self.hooks_dir.iterdir(), key=lambda p: p.name.lower()):
+            if item.is_file() and item.suffix == ".py" and not item.name.startswith("_"):
+                plugins.append({
+                    "name": item.stem,
+                    "enabled": item.stem not in disabled,
+                    "path": str(item),
+                })
+        return plugins
+
+    def toggle_plugin(self, name: str) -> bool:
+        """Enable or disable a plugin by stem name and reload hooks."""
+        from argent.config import set_disabled_plugins
+
+        disabled = list(get_disabled_plugins())
+        if name in disabled:
+            disabled = [p for p in disabled if p != name]
+            enabled = True
+        else:
+            disabled.append(name)
+            enabled = False
+        set_disabled_plugins(disabled)
+        self.reload_plugins()
+        return enabled
+
+    def delete_plugin(self, name: str) -> bool:
+        """Delete plugin `.py` file from hooks_dir and reload hooks."""
+        from argent.config import set_disabled_plugins
+
+        target = self.hooks_dir / f"{name}.py"
+        if not target.is_file():
+            return False
+        target.unlink()
+        disabled = [p for p in get_disabled_plugins() if p != name]
+        set_disabled_plugins(disabled)
+        self.reload_plugins()
+        return True
+
     def call_hook(self, event_name: str, *args, **kwargs):
         """
         Calls a specific event on all loaded plugins that implement it.

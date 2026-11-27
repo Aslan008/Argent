@@ -113,13 +113,13 @@ echo [3/4] Установка зависимостей проекта...
 
 if %USE_UV% equ 1 (
     echo   Установка пакетов через uv...
-    uv pip install --python "%VENV_PY%" -e .
+    uv pip install --python "%VENV_PY%" -e .[leeth]
     uv pip install --python "%VENV_PY%" maturin
 ) else (
     echo   Обновление pip, setuptools, wheel...
     "%VENV_PY%" -m pip install --upgrade pip setuptools wheel --quiet
     echo   Установка Argent и базовых библиотек...
-    "%VENV_PY%" -m pip install -e .
+    "%VENV_PY%" -m pip install -e .[leeth]
     "%VENV_PY%" -m pip install maturin
 )
 

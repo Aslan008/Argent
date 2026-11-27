@@ -429,9 +429,10 @@ def write(raw=None, index=None, status=None, content=None) -> str:
     return _report(items)
 
 
-def ephemeral_block(scope: str = "main") -> Optional[str]:
+def ephemeral_block(scope: str = "main", store: Optional[TodoStore] = None) -> Optional[str]:
     """The list as the model should see it at the tail of its next request."""
-    items = TODOS.get(scope)
+    target_store = TODOS if store is None else store
+    items = target_store.get(scope)
     if not items:
         return None
     block = ("## YOUR TODO LIST\n" + render(items, numbered=True) +
@@ -440,7 +441,7 @@ def ephemeral_block(scope: str = "main") -> Optional[str]:
     # A list nobody has moved in a while, with a step still "in progress", is the
     # shape a forgotten checklist takes. Said once, quietly, where the model looks:
     # a list that lies is worse than no list at all.
-    stale = TODOS.turns_since_change(scope)
+    stale = target_store.turns_since_change(scope)
     if stale >= STALE_TURNS and any(t.status == IN_PROGRESS for t in items):
         block += (f"\n(Этот список не менялся {stale} ход(ов), а шаг всё ещё in_progress. "
                   f"Либо отметь сделанное, либо сними отметку — список, который врёт, хуже пустого.)")

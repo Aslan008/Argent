@@ -918,7 +918,7 @@ def run_subagent(role: str, task: str, tools_json: str = None, isolation: str = 
     from src.agent.subagents import resolve_target
     try:
         model, provider, thinking = resolve_target(model, provider, thinking,
-                                                   strict=explicit_target)
+                                                   strict=explicit_target, role=role)
     except ValueError as e:
         return f"Error: {e}. Available: subagents(action=\"models\")."
 

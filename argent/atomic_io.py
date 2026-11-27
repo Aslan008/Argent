@@ -33,7 +33,7 @@ def atomic_write_bytes(path, writer) -> None:
     _atomic_write(path, writer, "wb")
 
 
-def _atomic_write(path, writer, mode: str, encoding: str = None) -> None:
+def _atomic_write(path, writer, mode: str, encoding: str | None = None) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     # Include PID, thread ID and UUID so concurrent writers don't clobber each other's temp.

@@ -29,12 +29,13 @@ jobs:
       - name: Lint (ruff)
         run: python -m ruff check .
 
+      - name: Typecheck core modules (mypy)
+        run: python -m mypy argent/atomic_io.py argent/host_os.py argent/logger.py argent/config.py argent/providers.py argent/agent.py argent/browser_engine.py argent/approval.py src/agent/compaction_log.py src/agent/plan_mode.py src/agent/todos.py src/agent/watches.py src/agent/critic.py src/agent/session_context.py src/agent/session_context.py
+
       # Browser and real-desktop tests are excluded via addopts in pytest.ini:
-      # they need a real CDP browser / an interactive desktop. Coverage is
-      # reported, not yet gated: the first honest number has to be measured
-      # before a threshold means anything.
+      # they need a real CDP browser / an interactive desktop.
       - name: Run unit tests
-        run: python -m pytest -q --cov=src --cov=tools --cov-report=term-missing:skip-covered
+        run: python -m pytest -q --cov=src --cov=tools --cov-report=term-missing:skip-covered --cov-fail-under=15
 
   # The installed artifact must contain every module the entry point imports.
   # A stale editable install once hid this locally: `argent` failed with

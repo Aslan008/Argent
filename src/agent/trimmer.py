@@ -379,9 +379,11 @@ def _summarize_with_llm(pre_distilled_text: str,
         "Conversation log:\n\n" + pre_distilled_text
     )
 
+    from argent import config
     from src.agent import service_llm
 
-    result = service_llm.run(prompt, per_call_timeout=timeout, ui=ui)
+    with config.thinking_scope(config.get_compaction_thinking_override()):
+        result = service_llm.run(prompt, per_call_timeout=timeout, ui=ui)
     if result.text is None:
         log.warning("Context summarization produced nothing (%s).", result.reason or "no reason given")
     return result.text

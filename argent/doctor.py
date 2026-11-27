@@ -119,14 +119,18 @@ def _check_browser():
     if not _module_available("playwright"):
         return (WARN, "playwright not installed — browser tools unavailable")
     try:
-        from argent.browser_detect import bundled_chromium_status, detect_browsers
+        from argent.browser_detect import bundled_chromium_status, detect_browsers, find_obscura
+        from argent.config import get_browser_engine
         browsers = detect_browsers()
         mode = get_browser_mode()
+        engine = get_browser_engine()
+        obscura = find_obscura()
         if mode == "user" and not browsers:
             return (WARN, "mode 'user' but no CDP-capable browser detected")
         names = ", ".join(b.key for b in browsers) if browsers else "none detected"
-        detail = f"mode '{mode}' ({get_browser_name()}); detected: {names}"
-        # The isolated mode (and the fallback of 'user') launches Playwright's own Chromium, whose revision is
+        obscura_desc = obscura.exe_path if obscura else "not found"
+        detail = f"mode '{mode}' (engine '{engine}', obscura: {obscura_desc}, user: {get_browser_name()}); detected: {names}"
+        # The isolated mode (and the fallback of 'user' / 'headed=True') uses Playwright's Chromium, whose revision is
         # pinned to the installed Playwright. A stale download means "Executable doesn't exist" at first use.
         bundled = bundled_chromium_status()
         if bundled["known"] and bundled["missing"]:

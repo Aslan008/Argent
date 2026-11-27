@@ -6,6 +6,7 @@ All of these support Chrome DevTools Protocol (CDP) for remote automation.
 """
 
 import os
+import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -121,6 +122,85 @@ def get_default_browser() -> Optional[BrowserInfo]:
     """
     browsers = detect_browsers()
     return browsers[0] if browsers else None
+
+
+def resolve_obscura_executable(raw_path: str) -> Optional[str]:
+    """Resolve an explicit file or directory path to the Obscura executable."""
+    if not raw_path or not isinstance(raw_path, str):
+        return None
+    cleaned = raw_path.strip().strip('"').strip("'")
+    if not cleaned:
+        return None
+    expanded = Path(os.path.expandvars(cleaned)).expanduser()
+    exe_name = "obscura.exe" if os.name == "nt" else "obscura"
+    if expanded.is_dir():
+        candidate = expanded / exe_name
+        return str(candidate) if candidate.is_file() else None
+    if expanded.is_file():
+        return str(expanded)
+    return None
+
+
+def find_obscura(custom_path: Optional[str] = None) -> Optional[BrowserInfo]:
+    """Locate the Obscura headless browser executable.
+
+    Search order:
+    1. Explicit custom_path (or config obscura_path)
+    2. OBSCURA_PATH / ARGENT_OBSCURA_PATH environment variables
+    3. System PATH (obscura.exe / obscura)
+    4. Known default install locations (including D:\\Obscura)
+    """
+    candidates: list[str] = []
+
+    if custom_path is None:
+        try:
+            from argent.config import get_obscura_path
+            custom_path = get_obscura_path()
+        except Exception:
+            custom_path = ""
+    if custom_path:
+        resolved = resolve_obscura_executable(custom_path)
+        if resolved:
+            candidates.append(resolved)
+
+    for env_key in ("OBSCURA_PATH", "ARGENT_OBSCURA_PATH"):
+        env_val = os.environ.get(env_key, "")
+        resolved = resolve_obscura_executable(env_val)
+        if resolved:
+            candidates.append(resolved)
+
+    for bin_name in (("obscura.exe", "obscura") if os.name == "nt" else ("obscura",)):
+        which_hit = shutil.which(bin_name)
+        if which_hit:
+            candidates.append(which_hit)
+
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA", "") or str(Path.home() / "AppData" / "Local")
+        program_files = os.environ.get("PROGRAMFILES", "")
+        candidates.extend([
+            os.path.join("D:\\", "Obscura", "obscura.exe"),
+            os.path.join(local_app_data, "Obscura", "obscura.exe"),
+            os.path.join(program_files, "Obscura", "obscura.exe") if program_files else "",
+            str(Path.home() / "Obscura" / "obscura.exe"),
+        ])
+    else:
+        candidates.extend([
+            "/usr/local/bin/obscura",
+            "/usr/bin/obscura",
+            str(Path.home() / ".local" / "bin" / "obscura"),
+            str(Path.home() / "Obscura" / "obscura"),
+        ])
+
+    for exe_path in candidates:
+        if exe_path and os.path.isfile(exe_path):
+            storage_dir = str(Path.home() / ".argent" / "obscura_storage")
+            return BrowserInfo(
+                name="Obscura",
+                key="obscura",
+                exe_path=exe_path,
+                user_data_dir=storage_dir,
+            )
+    return None
 
 
 def _playwright_browsers_dir() -> Optional[Path]:

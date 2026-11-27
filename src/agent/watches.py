@@ -90,7 +90,7 @@ class WatchRegistry:
         self._poll = poll_seconds
         self._clock = clock
         self._lock = threading.RLock()
-        self._watches = []
+        self._watches: list[Watch] = []
         self._next_id = 1
         self._handler: Optional[Callable[[str, Watch], None]] = None
         self._stop = threading.Event()
@@ -121,7 +121,7 @@ class WatchRegistry:
             now = self._clock()
             if until:
                 span = max(1, min(int(timeout or 600), MAX_TIMEOUT_SECONDS))
-                pids = frozenset()
+                pids: frozenset[int] = frozenset()
             else:
                 span = max(MIN_TIMER_SECONDS, min(int(delay), MAX_TIMER_SECONDS))
                 pids = running_background_pids()

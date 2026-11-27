@@ -34,7 +34,7 @@ def action_program(state: str) -> str:
         tok = tok.strip("`'\"()")
         if not tok or tok in _SKIP or _ASSIGN.match(tok) or tok.startswith("-"):
             continue
-        tok = re.split(r"[(\[{]", tok, 1)[0]
+        tok = re.split(r"[(\[{]", tok, maxsplit=1)[0]
         tok = tok.replace("\\", "/").rsplit("/", 1)[-1].lower()
         return tok
     return ""

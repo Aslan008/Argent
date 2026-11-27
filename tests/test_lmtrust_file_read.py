@@ -288,13 +288,13 @@ class TestGetFileOutlineEdgeCases:
 class TestGetFileOutlineAdversarial:
     """Invalid inputs that should produce an error, not a crash."""
 
-    def test_js_file_errors(self, tmp_path):
-        """A .js file is neither .py nor .cs — must return an error."""
-        f = tmp_path / "script.js"
-        f.write_text("function foo() { return 1; }\n", encoding="utf-8")
+    def test_unsupported_extension_errors(self, tmp_path):
+        """An unsupported/binary extension like .bin must return an error."""
+        f = tmp_path / "blob.bin"
+        f.write_bytes(b"\x00\x01\x02\x03")
         result = get_file_outline(str(f))
         assert "Error" in result
-        assert ".js" in result
+        assert ".bin" in result
 
     def test_syntax_error_file_errors(self, tmp_path):
         """A .py file with a SyntaxError must report it, not crash."""

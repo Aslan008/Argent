@@ -18,38 +18,97 @@ THRASH_MIN_SAVING = 0.25
 _COMPACTIONS: List[Dict[str, Any]] = []
 _COMPACTIONS_LOCK = threading.Lock()
 _COMPACTIONS_KEEP = 20
-#: Все сжатия беседы, без обрезки — по нему считается «сколько было за ход».
-#: Список выше обрезается до 20, поэтому длина списка для счёта не годится.
-_COMPACTIONS_TOTAL = 0
+
+
+class CompactionLog:
+    """Per-session compaction history and thrash detector."""
+
+    def __init__(
+        self,
+        entries: Optional[List[Dict[str, Any]]] = None,
+        lock: Optional[threading.Lock] = None,
+    ):
+        self._entries: List[Dict[str, Any]] = entries if entries is not None else []
+        self._lock: threading.Lock = lock if lock is not None else threading.Lock()
+        self._total: int = 0
+
+    def record(
+        self,
+        kind: str,
+        compression_id: int,
+        pre_tokens: int,
+        post_tokens: int,
+        model_name: str = "",
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Remember one compaction: what it started from, what it left, and when."""
+        saving = (1.0 - post_tokens / pre_tokens) if pre_tokens > 0 else 0.0
+        entry = {
+            "kind": kind,
+            "id": compression_id,
+            "pre_tokens": int(pre_tokens),
+            "post_tokens": int(post_tokens),
+            "saving": round(saving, 3),
+            "model": model_name,
+            "at": time.time() if now is None else now,
+        }
+        with self._lock:
+            self._entries.append(entry)
+            del self._entries[:-_COMPACTIONS_KEEP]
+            self._total += 1
+        return entry
+
+    def last(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            return dict(self._entries[-1]) if self._entries else None
+
+    def reset(self, *, clear_precompute: bool = True) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._total = 0
+        if clear_precompute:
+            from src.agent import summary_precompute
+            summary_precompute.reset()
+
+    def is_thrashing(self, now: Optional[float] = None) -> bool:
+        """True when the last THRASH_RUNS compactions came close together and saved little."""
+        now = time.time() if now is None else now
+        with self._lock:
+            recent = self._entries[-THRASH_RUNS:]
+        if len(recent) < THRASH_RUNS:
+            return False
+        if now - recent[0]["at"] > THRASH_WINDOW_SECONDS:
+            return False
+        return all(r["saving"] < THRASH_MIN_SAVING for r in recent)
+
+    def seq(self) -> int:
+        with self._lock:
+            return self._total
+
+    def count_since(self, seq: int) -> int:
+        try:
+            mark = int(seq or 0)
+        except (TypeError, ValueError):
+            mark = 0
+        with self._lock:
+            return max(0, self._total - mark)
+
+
+COMPACTION_LOG = CompactionLog(entries=_COMPACTIONS, lock=_COMPACTIONS_LOCK)
 
 
 def record_compaction(kind: str, compression_id: int, pre_tokens: int, post_tokens: int,
                       model_name: str = "", now: Optional[float] = None) -> Dict[str, Any]:
     """Remember one compaction: what it started from, what it left, and when."""
-    global _COMPACTIONS_TOTAL
-    saving = (1.0 - post_tokens / pre_tokens) if pre_tokens > 0 else 0.0
-    entry = {"kind": kind, "id": compression_id, "pre_tokens": int(pre_tokens), "post_tokens": int(post_tokens),
-             "saving": round(saving, 3), "model": model_name, "at": time.time() if now is None else now}
-    with _COMPACTIONS_LOCK:
-        _COMPACTIONS.append(entry)
-        del _COMPACTIONS[:-_COMPACTIONS_KEEP]
-        _COMPACTIONS_TOTAL += 1
-    return entry
+    return COMPACTION_LOG.record(kind, compression_id, pre_tokens, post_tokens, model_name=model_name, now=now)
 
 
 def last_compaction() -> Optional[Dict[str, Any]]:
-    with _COMPACTIONS_LOCK:
-        return dict(_COMPACTIONS[-1]) if _COMPACTIONS else None
+    return COMPACTION_LOG.last()
 
 
 def reset_compaction_history() -> None:
-    global _COMPACTIONS_TOTAL
-    with _COMPACTIONS_LOCK:
-        _COMPACTIONS.clear()
-        _COMPACTIONS_TOTAL = 0
-    # a summary written ahead of time belongs to the conversation that is being replaced as well
-    from src.agent import summary_precompute
-    summary_precompute.reset()
+    COMPACTION_LOG.reset(clear_precompute=True)
 
 
 def is_thrashing(now: Optional[float] = None) -> bool:
@@ -58,14 +117,7 @@ def is_thrashing(now: Optional[float] = None) -> bool:
     The usual cause: every request brings tens of thousands of tokens that are NOT in the history yet
     (a huge file pasted again and again, the active window itself over the budget). More compaction
     cannot help, and each one costs a model call: the person should be told, and the summariser left alone."""
-    now = time.time() if now is None else now
-    with _COMPACTIONS_LOCK:
-        recent = _COMPACTIONS[-THRASH_RUNS:]
-    if len(recent) < THRASH_RUNS:
-        return False
-    if now - recent[0]["at"] > THRASH_WINDOW_SECONDS:
-        return False
-    return all(r["saving"] < THRASH_MIN_SAVING for r in recent)
+    return COMPACTION_LOG.is_thrashing(now=now)
 
 
 def _fmt_tokens(n: int) -> str:
@@ -84,18 +136,12 @@ THRASH_ADVICE = ("Контекст сжимается слишком часто 
 
 def compaction_seq() -> int:
     """Сколько сжатий было в этой беседе. Монотонно, без обрезки — по нему считается «за ход»."""
-    with _COMPACTIONS_LOCK:
-        return _COMPACTIONS_TOTAL
+    return COMPACTION_LOG.seq()
 
 
 def count_since(seq: int) -> int:
     """Сжатия после метки `seq`. Ноль, если беседу за это время заменили (счётчик сброшен)."""
-    try:
-        mark = int(seq or 0)
-    except (TypeError, ValueError):
-        mark = 0
-    with _COMPACTIONS_LOCK:
-        return max(0, _COMPACTIONS_TOTAL - mark)
+    return COMPACTION_LOG.count_since(seq)
 
 
 def _compactions_word(n: int) -> str:

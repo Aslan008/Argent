@@ -484,18 +484,11 @@ def provider_ready(provider: str) -> tuple[bool, str]:
 
 
 def resolve_target(model: str = "", provider: str = "", thinking: str = "",
-                   strict: bool | None = None) -> tuple[str, str, str]:
+                   strict: bool | None = None, role: str = "") -> tuple[str, str, str]:
     """Model, provider and thinking level for a sub-agent, with the defaults applied.
 
-    Precedence: what the caller asked for, then the person's `subagent_*` keys,
-    then "as the main agent". A provider without a model uses that provider's
-    saved model; a model without a provider keeps the main provider.
-
-    `strict` decides whether an unconfigured provider is an error. A target the
-    caller picked explicitly is checked before a process starts — a 401 halfway
-    through an unattended run is the worst kind of surprise. A target that came
-    from the person's own config is attempted as written: that path already has
-    a fallback, and refusing it would take the choice away from them.
+    Precedence: what the caller asked for, then per-role orchestrator settings
+    (`role_models.<role>`), then the person's `subagent_*` keys, then "as the main agent".
     """
     from argent import config
 
@@ -503,11 +496,12 @@ def resolve_target(model: str = "", provider: str = "", thinking: str = "",
     if strict is None:
         strict = explicit_provider
 
-    thinking = (thinking or "").strip().lower() or config.get_subagent_thinking()
+    role_cfg = config.get_role_model_config(role) if (role or "").strip() else {}
+    thinking = (thinking or "").strip().lower() or role_cfg.get("thinking") or config.get_subagent_thinking()
     config.thinking_settings(thinking)         # a typo fails here, before anything runs
 
-    model = (model or "").strip() or config.get_subagent_model()
-    provider = (provider or "").strip() or config.get_subagent_provider()
+    model = (model or "").strip() or role_cfg.get("model") or config.get_subagent_model()
+    provider = (provider or "").strip() or role_cfg.get("provider") or config.get_subagent_provider()
 
     if provider:
         if strict:
