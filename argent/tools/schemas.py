@@ -1755,7 +1755,7 @@ TOOL_SCHEMAS.append({
                 },
                 "hard": {
                     "type": "array",
-                    "description": "Hard constraint strings or {name, expr} objects (implies, iff, xor, ite, distinct, at_most_k, exactly_k).",
+                    "description": "Hard constraint strings or {name, expr} (implies(a,b), iff(a,b), xor, ite, distinct(...), at_most_k([bools], k), at_least_k([bools], k), exactly_k([bools], k)).",
                 },
                 "mode": {
                     "type": "string",

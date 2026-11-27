@@ -115,6 +115,7 @@ class TestSolveConstraints:
                 "a < b",
                 "implies(flag, c == 3)",
                 "flag",
+                "at_most_k(a == 1, b == 1, c == 1, 1)",
             ],
             backend=backend,
         )

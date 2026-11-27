@@ -348,10 +348,14 @@ class ExprCompiler:
                         clauses.append(_to_bool(a != b, self.ctx))
             return smt_ast.And(*clauses, ctx=self.ctx)
         if fn in ("at_most_k", "at_least_k", "exactly_k"):
-            if len(args) != 2 or not isinstance(args[0], list) or not isinstance(args[1], int):
+            if len(args) == 2 and isinstance(args[0], list) and isinstance(args[1], int) and not isinstance(args[1], bool):
+                bool_items, k_val = args[0], int(args[1])
+            elif len(args) >= 2 and isinstance(args[-1], int) and not isinstance(args[-1], bool):
+                bool_items, k_val = args[:-1], int(args[-1])
+            else:
                 raise ExprParseError(f"{fn}([b1, b2, ...], k) expects a list of booleans and an integer k")
             mode = fn.replace("_k", "")
-            return _cardinality_clauses(args[0], int(args[1]), mode, self.ctx)
+            return _cardinality_clauses(bool_items, k_val, mode, self.ctx)
         if fn == "sum":
             items = args[0] if len(args) == 1 and isinstance(args[0], list) else args
             if not items:
